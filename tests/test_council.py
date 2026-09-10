@@ -344,3 +344,115 @@ class ValidatorContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestFreeTierAndDynamicPanel(unittest.TestCase):
+    """Added 2026-09-10 after the shipped default panel rotted.
+
+    Four of six configured models were gone: gpt-oss-120b EOL 09-03,
+    minimax-m3 EOL 09-09, and three more 404 or refuse connections. A council
+    that seats models by hand goes stale the moment a vendor retires one, and
+    the failure is silent — you get one panelist and a review that looks like it
+    happened.
+    """
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("council", SCRIPT)
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+
+    # ── free-tier handling ────────────────────────────────────────────────
+    def test_free_models_are_recognised(self):
+        self.assertTrue(self.m.is_free("google/gemma-4-31b-it:free"))
+        self.assertFalse(self.m.is_free("gpt-5.2"))
+        self.assertFalse(self.m.is_free("nvidia/nemotron-3-super-120b-a12b"))
+
+    def test_free_models_get_a_bigger_token_budget(self):
+        """Measured on OpenRouter: four free models returned EMPTY content at
+        700 tokens while spending 2,100-2,400 on hidden reasoning, and answered
+        properly at 3,000. A budget sized for the visible answer buys none."""
+        self.assertGreater(self.m.budget_for_model("x/y:free", 700), 700)
+        self.assertEqual(self.m.budget_for_model("gpt-5.2", 700), 700)
+
+    # ── the probe must be realistic ───────────────────────────────────────
+    def test_the_probe_prompt_is_not_one_line(self):
+        """`probe = "Reply with: ok"` is why kimi-k3 looked healthy and then
+        could not answer a real prompt. A short probe measures the wrong thing:
+        of 58 NIM models that passed a one-liner, 2 could handle a full prompt."""
+        # 400 is a floor against a ONE-LINER, not a target length. The failure
+        # being guarded is "Reply with: ok" (14 chars), not "slightly short".
+        self.assertGreater(len(self.m.PROBE_PROMPT), 400)
+        self.assertIn("\n", self.m.PROBE_PROMPT)
+
+    # ── provider preference ───────────────────────────────────────────────
+    def test_provider_preference_defaults_to_nvidia_then_openrouter(self):
+        order = self.m.provider_order({"providers": {"openrouter": {}, "nvidia": {}}})
+        self.assertEqual(order[0], "nvidia")
+        self.assertIn("openrouter", order)
+
+    def test_an_explicit_preference_is_honoured(self):
+        cfg = {"provider_preference": ["openrouter", "nvidia"],
+               "providers": {"openrouter": {}, "nvidia": {}}}
+        self.assertEqual(self.m.provider_order(cfg)[0], "openrouter")
+
+    def test_a_preference_naming_an_unconfigured_provider_is_skipped(self):
+        cfg = {"provider_preference": ["ghost", "nvidia"], "providers": {"nvidia": {}}}
+        self.assertEqual(self.m.provider_order(cfg), ["nvidia"])
+
+    # ── candidate selection ───────────────────────────────────────────────
+    def test_openrouter_candidates_are_free_only(self):
+        """A paid OpenRouter model would bill silently. The whole point of that
+        provider here is the zero-cost tier."""
+        cat = [{"id": "a/paid-model"}, {"id": "b/good:free"}, {"id": "c/embed:free"}]
+        got = self.m.candidate_models(cat, "openrouter", dead=set(), in_use=set())
+        self.assertIn("b/good:free", got)
+        self.assertNotIn("a/paid-model", got)
+
+    def test_non_chat_models_are_excluded(self):
+        cat = [{"id": "x/embed-v2:free"}, {"id": "x/rerank:free"}, {"id": "x/chat:free"}]
+        got = self.m.candidate_models(cat, "openrouter", dead=set(), in_use=set())
+        self.assertEqual(got, ["x/chat:free"])
+
+    def test_image_models_are_not_seated_as_reviewers(self):
+        """--autopanel seated google/diffusiongemma-26b-a4b-it as the security
+        reviewer on its first run. It answered the probe — an image generator
+        emits text happily — so responding is not evidence of being a chat
+        model."""
+        cat = [{"id": "google/diffusiongemma-26b-a4b-it"}, {"id": "x/chat:free"}]
+        got = self.m.candidate_models(cat, "nvidia", dead=set(), in_use=set())
+        self.assertNotIn("google/diffusiongemma-26b-a4b-it", got)
+
+    def test_known_dead_models_are_not_reprobed(self):
+        cat = [{"id": "x/dead:free"}, {"id": "x/live:free"}]
+        got = self.m.candidate_models(cat, "openrouter", dead={"x/dead:free"},
+                                      in_use=set())
+        self.assertEqual(got, ["x/live:free"])
+
+    def test_nvidia_candidates_are_not_filtered_to_free(self):
+        """NVIDIA's catalog carries no :free suffix — the whole key is free."""
+        cat = [{"id": "nvidia/nemotron-3-super-120b-a12b"}]
+        got = self.m.candidate_models(cat, "nvidia", dead=set(), in_use=set())
+        self.assertEqual(got, ["nvidia/nemotron-3-super-120b-a12b"])
+
+    # ── seating ───────────────────────────────────────────────────────────
+    def test_seating_prefers_distinct_lineages(self):
+        """One vendor wearing five hats is one opinion. Lineage diversity is the
+        entire premise of a cross-vendor council."""
+        probed = [{"model": "acme/fast-a:free", "elapsed": 1.0, "ok": True},
+                  {"model": "acme/fast-b:free", "elapsed": 1.1, "ok": True},
+                  {"model": "other/slower:free", "elapsed": 9.0, "ok": True}]
+        seats = self.m.seat_from_probes(probed, roles=["r1", "r2"])
+        vendors = {s["model"].split("/")[0] for s in seats}
+        self.assertEqual(len(vendors), 2, f"expected 2 lineages, got {seats}")
+
+    def test_only_models_that_answered_are_seated(self):
+        probed = [{"model": "a/ok:free", "elapsed": 2.0, "ok": True},
+                  {"model": "b/dead:free", "elapsed": 30.0, "ok": False}]
+        seats = self.m.seat_from_probes(probed, roles=["r1", "r2"])
+        self.assertEqual([s["model"] for s in seats], ["a/ok:free"])
+
+    def test_no_survivors_seats_nobody_rather_than_guessing(self):
+        seats = self.m.seat_from_probes(
+            [{"model": "a/x:free", "elapsed": 30.0, "ok": False}], roles=["r1"])
+        self.assertEqual(seats, [])

@@ -54,7 +54,13 @@ SLOW_SECONDS = 120
 
 # Substrings marking models that cannot serve as review panelists.
 NON_CHAT = ("embed", "rerank", "vision", "image", "ocr", "parse", "speech",
-            "translate", "guard", "safety", "reward", "vl-", "-vl", "omni")
+            "translate", "guard", "safety", "reward", "vl-", "-vl", "omni",
+            # "diffusion" added 2026-09-10: --autopanel seated
+            # google/diffusiongemma-26b-a4b-it as a security reviewer. It ANSWERED
+            # the probe, so liveness alone does not identify a chat model — an
+            # image generator will happily emit text. Filter by what a model IS,
+            # not only by whether it responds.
+            "diffusion")
 
 
 # --------------------------------------------------------------------------- io
@@ -348,6 +354,130 @@ def _post_chat(url: str, api_key: str, payload: dict, timeout: int) -> dict:
         return _request(url, api_key, timeout, retry)
 
 
+# A REALISTIC probe. `"Reply with: ok"` is what a probe used to be, and it is why
+# kimi-k3 looked healthy on 2026-09-07 and could not answer a real prompt two days
+# later: of 58 NIM models that pass a one-liner, 2 handled a full-length request.
+# A probe must resemble the work.
+PROBE_PROMPT = (
+    "You are reviewing a code change. Below is a small diff.\n\n"
+    "```diff\n"
+    "-    if active_count(items) >= MAX_ITEMS:\n"
+    "-        return []\n"
+    "+    if held_count(items) >= MAX_HELD:\n"
+    "+        return []\n"
+    "+    if open_count(items) >= MAX_OPEN:\n"
+    "+        return []\n"
+    "```\n\n"
+    "The original single cap counted both held and open items together, so held "
+    "items consumed slots meant for open ones. The change splits them into two "
+    "independent caps.\n\n"
+    "In three sentences: name the one risk this split introduces that the single "
+    "cap did not have, and say what would bound it. Be specific and do not "
+    "restate the diff."
+)
+
+# Free models reason before they answer and bill it against the same budget.
+# Measured on OpenRouter 2026-09-10: four returned EMPTY content at 700 tokens
+# while spending 2,100-2,400 on hidden reasoning, and answered in 3-10s at 3,000.
+FREE_TIER_TOKENS = 3000
+
+
+def is_free(model: str) -> bool:
+    """Whether this model id is on a provider's zero-cost tier."""
+    return str(model).endswith(":free")
+
+
+def budget_for_model(model: str, configured: int) -> int:
+    """Token budget, never below what a free reasoning model needs to speak.
+
+    A per-panelist value can RAISE this, never lower it below the floor: the
+    caller knows it wants more, the model family knows what it needs to produce
+    anything at all.
+    """
+    return max(configured, FREE_TIER_TOKENS) if is_free(model) else configured
+
+
+def provider_order(cfg: dict) -> list:
+    """Providers in the order the panel should draw from.
+
+    Default is NVIDIA first, then OpenRouter: one NVIDIA key is account-level and
+    covers a whole catalog, while OpenRouter's free tier is rate-limited to 50
+    requests a day at a zero balance. Draw from the roomier one first and fall
+    through. `provider_preference` in config overrides; a name with no configured
+    provider is skipped rather than crashing the run.
+    """
+    configured = cfg.get("providers", {})
+    pref = cfg.get("provider_preference") or ["nvidia", "openrouter", "openai"]
+    ordered = [n for n in pref if n in configured]
+    return ordered + [n for n in configured if n not in ordered]
+
+
+def candidate_models(catalog: list, provider_name: str, *, dead: set,
+                     in_use: set) -> list:
+    """Chat models worth probing from one provider's catalog.
+
+    OpenRouter is filtered to `:free` — a paid model there would bill silently,
+    and the zero-cost tier is the entire reason that provider is in the list.
+    NVIDIA is NOT filtered: its catalog carries no suffix because the key itself
+    is free.
+
+    Models already seated, or previously found dead, are skipped. The catalog
+    over-reports badly — 44 of 58 NIM ids returned 404 when probed — so the dead
+    set is how a run stops paying for yesterday's discoveries.
+    """
+    out = []
+    for entry in catalog:
+        mid = entry.get("id") if isinstance(entry, dict) else str(entry)
+        if not mid or mid in dead or mid in in_use:
+            continue
+        if any(t in mid.lower() for t in NON_CHAT):
+            continue
+        if provider_name == "openrouter" and not is_free(mid):
+            continue
+        out.append(mid)
+    return out
+
+
+def seat_from_probes(probed: list, roles: list) -> list:
+    """Turn probe results into panel seats: fastest first, one per lineage.
+
+    ONLY models that actually answered are seated — a probe that failed is not a
+    slower panelist, it is an absent one.
+
+    KNOWN LIMITATION: ranking by latency systematically favours SMALL models,
+    and small models are usually weaker reviewers. The first run seated a 2.6B
+    model as the architecture reviewer purely because it was fast. Speed is used
+    because it is the only thing that can be measured automatically — review
+    QUALITY cannot be, and inventing a quality score from parameter counts in a
+    model id would be a guess dressed as a measurement. Treat the output as a
+    proposal: it is a dry run by default for exactly this reason.
+
+    Lineage diversity is enforced before speed. Five seats from one vendor is one
+    opinion wearing five hats, which is the failure a cross-vendor council exists
+    to avoid; a second model from an already-seated vendor is only used once every
+    distinct lineage has a seat.
+    """
+    ok = sorted([r for r in probed if r.get("ok")],
+                key=lambda r: r.get("elapsed", float("inf")))
+    seats, seen = [], set()
+    for r in ok:
+        if len(seats) >= len(roles):
+            break
+        vendor = r["model"].split("/")[0]
+        if vendor in seen:
+            continue
+        seen.add(vendor)
+        seats.append({"model": r["model"], "elapsed": r.get("elapsed")})
+    for r in ok:                      # backfill only after every lineage is in
+        if len(seats) >= len(roles):
+            break
+        if r["model"] not in {s["model"] for s in seats}:
+            seats.append({"model": r["model"], "elapsed": r.get("elapsed")})
+    for seat, role in zip(seats, roles):
+        seat["role"] = role
+    return seats
+
+
 def lineage_of(panelist: dict) -> str:
     """Which training lineage a panelist belongs to.
 
@@ -496,7 +626,10 @@ def ask(cfg: dict, roles: dict, creds: dict, panelist: dict,
             {"role": "user", "content": prompt},
         ],
         "temperature": panelist.get("temperature", 0.2),
-        "max_tokens": max_tokens or panelist.get("max_tokens", 4096),
+        # Free models spend the budget on hidden reasoning before writing a word;
+        # budget_for_model raises the floor for them and leaves paid models alone.
+        "max_tokens": budget_for_model(
+            panelist["model"], max_tokens or panelist.get("max_tokens", 4096)),
         "stream": False,
     }
     if panelist.get("top_p") is not None:
@@ -762,6 +895,104 @@ def cmd_health(cfg: dict, creds: dict, timeout: int) -> int:
     return 1
 
 
+def cmd_autopanel(cfg: dict, creds: dict, timeout: int, apply: bool = False) -> int:
+    """Discover a working panel instead of trusting a hand-written one.
+
+    Why this exists: on 2026-09-10 four of the six shipped panelists were gone —
+    gpt-oss-120b EOL on 09-03, minimax-m3 EOL on 09-09, three more 404 or
+    refusing connections — and the review that surfaced it ran with ONE seat. A
+    hand-maintained panel rots silently, and a one-panelist review still prints
+    like a review.
+
+    Providers are drawn in `provider_order`: NVIDIA first (one account-level key,
+    a whole catalog), then OpenRouter's `:free` tier (no card, but 50 requests a
+    day at a zero balance, so it is the fallback rather than the first stop).
+
+    Every candidate is probed on PROBE_PROMPT — a real request, not "reply ok".
+    That distinction is the whole point: a one-liner passed 58 NIM models of
+    which 2 could handle real work.
+    """
+    roles_doc = load_json(ROLES_PATH if ROLES_PATH.exists()
+                          else BUNDLED / "roles.json", "roles")
+    roles = list((roles_doc or {}).get("roles", {}).keys()) or [
+        "correctness", "architecture", "data-integrity", "security", "regression"]
+    health = load_health()
+    dead = set(health.get("unavailable", []))
+    in_use: set = set()
+    probed: list = []
+
+    for pname in provider_order(cfg):
+        if len(probed) and len([r for r in probed if r["ok"]]) >= len(roles):
+            break
+        provider = cfg["providers"][pname]
+        key = resolve_key(provider, creds)
+        if not key:
+            print(f"  {pname}: no key configured — skipping")
+            continue
+        try:
+            data = _request(provider["base_url"].rstrip("/") + "/models", key, timeout)
+        except Exception as exc:
+            print(f"  {pname}: catalog unavailable ({exc}) — skipping")
+            continue
+        cands = candidate_models(data.get("data", []), pname,
+                                 dead=dead, in_use=in_use)[:14]
+        if not cands:
+            print(f"  {pname}: no candidates")
+            continue
+        print(f"  {pname}: probing {len(cands)} model(s) on a real prompt...")
+        with ThreadPoolExecutor(max_workers=min(len(cands), 4)) as pool:
+            futs = {pool.submit(
+                ask, cfg, {"roles": {}}, creds,
+                {"name": mid, "model": mid, "provider": pname,
+                 "lens": "You are a test probe.", "lens_label": "probe"},
+                PROBE_PROMPT, 45, 1200): mid for mid in cands}
+            for f in as_completed(futs):
+                # The model id comes from the futures map, not the result: a
+                # failed ask() does not always carry one, and losing the id is
+                # how a dead model escapes the `unavailable` cache and gets
+                # re-probed on every future run.
+                mid = futs[f]
+                r = dict(f.result())
+                r["model"], r["provider"] = mid, pname
+                probed.append(r)
+                if not r.get("ok"):
+                    dead.add(mid)
+
+    ok = [r for r in probed if r["ok"]]
+    print(f"\n  {len(ok)} of {len(probed)} answered a real prompt")
+    seats = seat_from_probes(probed, roles)
+    if not seats:
+        print("  No model answered. Panel unchanged — a council with no seats is "
+              "not a council, and seating an unprobed model would only hide that.")
+        return 1
+
+    print("\nProposed panel:")
+    panelists = []
+    for seat in seats:
+        src = next(r for r in ok if r["model"] == seat["model"])
+        print(f"  {seat['role']:16} {seat['elapsed']:>6.1f}s  "
+              f"{src['provider']}/{seat['model']}")
+        panelists.append({
+            "name": seat["model"].split("/")[-1].split(":")[0][:12],
+            "provider": src["provider"], "model": seat["model"],
+            "role": seat["role"], "enabled": True,
+            "max_tokens": 8192, "timeout": 300,
+        })
+
+    # Remember what died, whether or not the panel is applied: the next run must
+    # not pay to rediscover it.
+    health["unavailable"] = sorted(dead)
+    save_json(HEALTH_PATH, health)
+
+    if not apply:
+        print("\n(dry run — re-run with --apply to write this panel)")
+        return 0
+    cfg["panelists"] = panelists
+    save_json(CONFIG_PATH, cfg)
+    print(f"\nWrote {len(panelists)} panelist(s) to {CONFIG_PATH}")
+    return 0
+
+
 def cmd_suggest_swap(cfg: dict, creds: dict, name: str, timeout: int) -> int:
     """Probe alternative models for a panelist and rank them by measured latency."""
     target = next((p for p in cfg["panelists"] if p["name"] == name), None)
@@ -810,14 +1041,14 @@ def cmd_suggest_swap(cfg: dict, creds: dict, name: str, timeout: int) -> int:
     if dead:
         print(f"(skipping {len(dead)} models known to be unavailable)")
 
-    print(f"Probing {len(cands)} candidates (~10 tokens each)...\n")
-    probe = "Reply with: ok"
+    print(f"Probing {len(cands)} candidates on a REAL prompt...\n")
+    probe = PROBE_PROMPT
     results = []
     with ThreadPoolExecutor(max_workers=min(len(cands), 6)) as pool:
         futs = {pool.submit(ask, cfg, {"roles": {}}, creds,
                             {**target, "name": mid, "model": mid,
                              "lens": "You are a test probe.", "lens_label": "probe"},
-                            probe, 60, 8): mid for mid in cands}
+                            probe, 60, 1200): mid for mid in cands}
         for f in as_completed(futs):
             results.append(f.result())
 
@@ -1281,6 +1512,11 @@ def main() -> int:
     ap.add_argument("--diagnose-key", metavar="PROVIDER",
                     help="explain why a key does or does not resolve")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--autopanel", action="store_true",
+                    help="probe live models and propose a working panel "
+                         "(NVIDIA first, then OpenRouter :free)")
+    ap.add_argument("--apply", action="store_true",
+                    help="with --autopanel, write the proposed panel to config")
     ap.add_argument("--serve", action="store_true",
                     help="open the local configuration UI in a browser")
     ap.add_argument("--port", type=int, default=8787,
@@ -1320,6 +1556,9 @@ def main() -> int:
         return cmd_suggest_swap(cfg, creds, args.suggest_swap, timeout)
 
     panel = select_panel(cfg, args.only)
+    if args.autopanel:
+        return cmd_autopanel(cfg, creds, timeout, apply=args.apply)
+
     if args.check:
         return cmd_check(cfg, roles, creds, panel, timeout)
 

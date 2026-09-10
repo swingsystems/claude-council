@@ -1,6 +1,6 @@
 {
   "timeout_seconds": 600,
-  "_comment": "Keys are NOT stored here. Resolution order: environment variable named in api_key_env, then macOS Keychain item named in keychain_service, then credentials.json (mode 0600). These model IDs are a STARTING POINT, not a guarantee -- the catalog lists models the gateway does not serve. Always run --check after install, and --list-models to find live ones.",
+  "_comment": "Keys are NOT stored here. Resolution order: environment variable named in api_key_env, then macOS Keychain item named in keychain_service, then credentials.json (mode 0600). These model IDs ROT \u2014 four of the six shipped here were retired within six weeks. Do not trust them and do not trust the catalog either: it lists models the gateway does not serve (44 of 58 NIM ids returned 404 when probed). Run `--autopanel` after install: it probes live models on a REAL prompt and proposes a working panel. `--autopanel --apply` writes it.",
   "providers": {
     "nvidia": {
       "base_url": "https://integrate.api.nvidia.com/v1",
@@ -13,6 +13,12 @@
       "api_key_env": "OPENAI_API_KEY",
       "_signup": "https://platform.openai.com/api-keys",
       "keychain_service": "openai-api-key"
+    },
+    "openrouter": {
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "_signup": "https://openrouter.ai/keys -- ':free' models need no card and no balance",
+      "keychain_service": "openrouter-api-key"
     }
   },
   "panelists": [
@@ -21,50 +27,51 @@
       "provider": "openai",
       "model": "gpt-5.2",
       "role": "correctness",
-      "enabled": true
-    },
-    {
-      "name": "gptoss",
-      "provider": "nvidia",
-      "model": "openai/gpt-oss-120b",
-      "role": "architecture",
       "enabled": true,
       "max_tokens": 8192,
       "timeout": 300
     },
     {
-      "name": "deepseek",
-      "provider": "nvidia",
-      "model": "deepseek-ai/deepseek-v4-pro-0813",
+      "name": "ling",
+      "provider": "openrouter",
+      "model": "inclusionai/ling-3.0-flash-fin:free",
       "role": "data-integrity",
       "enabled": true,
       "max_tokens": 8192,
       "timeout": 300
     },
     {
-      "name": "kimi",
-      "provider": "nvidia",
-      "model": "moonshotai/kimi-k3",
+      "name": "cohere",
+      "provider": "openrouter",
+      "model": "cohere/north-mini-code:free",
       "role": "security",
       "enabled": true,
-      "max_tokens": 8192
+      "max_tokens": 8192,
+      "timeout": 300
+    },
+    {
+      "name": "dots",
+      "provider": "openrouter",
+      "model": "dots-studio/dots-3-note-preview:free",
+      "role": "architecture",
+      "enabled": true,
+      "max_tokens": 8192,
+      "timeout": 300
     },
     {
       "name": "nemotron",
       "provider": "nvidia",
-      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "model": "nvidia/nemotron-3-super-120b-a12b",
       "role": "regression",
       "enabled": true,
       "max_tokens": 8192,
-      "timeout": 900
-    },
-    {
-      "name": "minimax",
-      "provider": "nvidia",
-      "model": "minimaxai/minimax-m3",
-      "role": "performance",
-      "enabled": true,
-      "max_tokens": 8192
+      "timeout": 300
     }
-  ]
+  ],
+  "provider_preference": [
+    "nvidia",
+    "openrouter",
+    "openai"
+  ],
+  "_provider_preference_note": "Order --autopanel draws from. NVIDIA first: one account-level key covers a whole catalog. OpenRouter second: its ':free' tier needs no card, but is capped at 50 requests/day on a zero balance, so it is the fallback rather than the first stop. Only ':free' models are ever drawn from OpenRouter \u2014 a paid one there would bill silently."
 }
