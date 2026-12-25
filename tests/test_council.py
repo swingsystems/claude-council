@@ -549,3 +549,181 @@ class TestStrategyRolesAndPerRunOverride(unittest.TestCase):
         panel = [{"name": "a", "role": "correctness"}]
         self.m.apply_role_override(panel, "risk-of-ruin")
         self.assertEqual(panel[0]["role"], "correctness")
+
+
+class AutoReplaceTests(unittest.TestCase):
+    """Dead panelists get replaced; busy or mis-keyed ones never do."""
+
+    def setUp(self):
+        import importlib.util
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["COUNCIL_HOME"] = str(Path(self.tmp.name) / "council")
+        spec = importlib.util.spec_from_file_location("council_ar", SCRIPT)
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+        self.m.ensure_home()
+        os.environ.pop("COUNCIL_HOME", None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _cfg(self):
+        return {"providers": {"nvidia": {"base_url": "http://x", "api_key_env": "X"}},
+                "panelists": [
+                    {"name": "gpt", "provider": "nvidia", "model": "openai/gpt-x",
+                     "role": "correctness", "enabled": True},
+                    {"name": "mistral", "provider": "nvidia",
+                     "model": "mistralai/old", "role": "product", "enabled": True,
+                     "extra_body": {"reasoning_effort": "high"}, "timeout": 300}]}
+
+    def _fail(self, name, err, n=1):
+        for _ in range(n):
+            self.m.record_outcomes([{"name": name, "ok": False, "error": err}])
+
+    # -- the crash that started this
+    def test_http_detail_survives_an_error_without_a_stream(self):
+        import urllib.error
+        exc = urllib.error.HTTPError("u", 400, "DEGRADED function cannot be invoked",
+                                     {}, None)
+        self.assertIn("DEGRADED", self.m._http_detail(exc))
+
+    def test_ask_does_not_raise_on_a_rebuilt_400(self):
+        import urllib.error
+        def boom(*a, **k):
+            raise urllib.error.HTTPError("u", 400, "DEGRADED function", {}, None)
+        self.m._post_chat = boom
+        self.m.resolve_key = lambda p, c: "k"
+        r = self.m.ask(self._cfg(), {"roles": {}}, {},
+                       {"name": "p", "provider": "nvidia", "model": "a/b",
+                        "lens": "x"}, "hi", 5)
+        self.assertFalse(r["ok"])
+        self.assertIn("DEGRADED", r["error"])
+
+    # -- classification
+    def test_new_failure_kinds(self):
+        c = self.m.classify_error
+        self.assertEqual(c("HTTP 400: DEGRADED function cannot be invoked"), "degraded")
+        self.assertEqual(c("RemoteDisconnected: Remote end closed"), "unreachable")
+        self.assertEqual(c("HTTP 410: end of life"), "retired")
+
+    # -- when to replace
+    def test_retired_is_replaced_on_the_first_failure(self):
+        self._fail("mistral", "HTTP 410: reached its end of life")
+        e = self.m.load_health()["panelists"]["mistral"]
+        self.assertEqual(self.m.needs_replacement(e), "retired")
+
+    def test_not_found_needs_a_streak(self):
+        self._fail("k", "HTTP 404: Not Found", 2)
+        e = self.m.load_health()["panelists"]["k"]
+        self.assertIsNone(self.m.needs_replacement(e))
+        self._fail("k", "HTTP 404: Not Found")
+        e = self.m.load_health()["panelists"]["k"]
+        self.assertIn("3 runs in a row", self.m.needs_replacement(e))
+
+    def test_a_success_resets_the_streak(self):
+        self._fail("k", "HTTP 404: Not Found", 2)
+        self.m.record_outcomes([{"name": "k", "ok": True, "elapsed": 1.0}])
+        self._fail("k", "HTTP 404: Not Found", 2)
+        e = self.m.load_health()["panelists"]["k"]
+        self.assertEqual(e["streak"], 2)
+        self.assertIsNone(self.m.needs_replacement(e))
+
+    def test_busy_or_miskeyed_models_are_never_auto_replaced(self):
+        for err in ("HTTP 529 overloaded", "timed out", "HTTP 401: bad key"):
+            name = err[:6]
+            self._fail(name, err, 10)
+            e = self.m.load_health()["panelists"][name]
+            self.assertIsNone(self.m.needs_replacement(e), err)
+
+    def test_legacy_entry_without_streak_uses_lifetime_record(self):
+        e = {"attempts": 49, "ok": 21, "errors": {"not_found": 15, "other": 10},
+             "last_error": "HTTP 404"}
+        self.assertIn("mostly not_found", self.m.needs_replacement(e))
+        e2 = {"attempts": 49, "ok": 21, "errors": {"overloaded": 28}}
+        self.assertIsNone(self.m.needs_replacement(e2))
+
+    # -- what replacement does
+    def test_auto_replace_rewrites_the_seat_and_logs_it(self):
+        cfg = self._cfg()
+        self.m.save_json(self.m.CONFIG_PATH, cfg)
+        self._fail("mistral", "HTTP 410: end of life")
+        finder = lambda *a, **k: ({"model": "qwen/qwen3-new", "elapsed": 9.0, "ok": True}, [])
+        done = self.m.auto_replace(cfg, {}, 5, log=lambda m: None, finder=finder)
+        self.assertEqual(len(done), 1)
+        seat = next(p for p in cfg["panelists"] if p["model"] == "qwen/qwen3-new")
+        self.assertEqual(seat["role"], "product")          # role kept
+        self.assertEqual(seat["timeout"], 300)             # settings kept
+        self.assertNotIn("extra_body", seat)               # model-specific, dropped
+        self.assertNotEqual(seat["name"], "mistral")       # fresh health history
+        h = self.m.load_health()
+        self.assertEqual(h["replacements"][0]["old_model"], "mistralai/old")
+        self.assertIn("mistralai/old", h["unavailable"])
+        on_disk = json.loads(self.m.CONFIG_PATH.read_text())
+        self.assertIn("qwen/qwen3-new", [p["model"] for p in on_disk["panelists"]])
+
+    def test_no_working_candidate_leaves_the_panel_alone(self):
+        cfg = self._cfg()
+        before = json.dumps(cfg, sort_keys=True)
+        self._fail("mistral", "HTTP 410: end of life")
+        done = self.m.auto_replace(cfg, {}, 5, log=lambda m: None,
+                                   finder=lambda *a, **k: (None, []))
+        self.assertEqual(done, [])
+        self.assertEqual(json.dumps(cfg, sort_keys=True), before)
+
+    def test_healthy_panel_probes_nothing(self):
+        called = []
+        self.m.auto_replace(self._cfg(), {}, 5, log=lambda m: None,
+                            finder=lambda *a, **k: called.append(1) or (None, []))
+        self.assertEqual(called, [])
+
+    def test_one_bad_probe_does_not_sink_the_search(self):
+        m = self.m
+        m.resolve_key = lambda p, c: "k"
+        m._request = lambda *a, **k: {"data": [{"id": "deepseek-ai/deepseek-v9"},
+                                               {"id": "qwen/qwen3-big"}]}
+        def fake_ask(cfg, roles, creds, p, *a, **k):
+            if p["model"].startswith("deepseek"):
+                raise KeyError("file")
+            return {"name": p["model"], "ok": True, "elapsed": 3.0}
+        m.ask = fake_ask
+        best, results = m.find_replacement(self._cfg(), {}, self._cfg()["panelists"][1],
+                                           5, log=lambda s: None)
+        self.assertEqual(best["model"], "qwen/qwen3-big")
+        self.assertEqual(len(results), 2)
+
+    def test_a_new_vendor_beats_a_faster_seated_one(self):
+        m = self.m
+        m.resolve_key = lambda p, c: "k"
+        m._request = lambda *a, **k: {"data": [{"id": "openai/gpt-oss-fast"},
+                                               {"id": "qwen/qwen3-slow"}]}
+        m.ask = lambda cfg, roles, creds, p, *a, **k: {
+            "name": p["model"], "ok": True,
+            "elapsed": 1.0 if "fast" in p["model"] else 20.0}
+        best, _ = m.find_replacement(self._cfg(), {}, self._cfg()["panelists"][1],
+                                     5, log=lambda s: None)
+        self.assertEqual(best["model"], "qwen/qwen3-slow")
+
+    def test_small_models_are_recognised(self):
+        small = self.m.looks_small
+        for mid in ("poolside/laguna-xs-2.1", "thinkingmachines/inkling-2-mini",
+                    "meta/llama-3.1-8b-instruct", "x/nano-9"):
+            self.assertTrue(small(mid), mid)
+        for mid in ("nvidia/nemotron-3-ultra-550b-a55b", "qwen/qwen3-235b-a22b",
+                    "deepseek-ai/deepseek-v3.2", "openai/gpt-5.2",
+                    "minimaxai/minimax-m3.1-flash"):
+            self.assertFalse(small(mid), mid)
+
+    def test_a_big_seated_vendor_beats_a_tiny_new_one(self):
+        m = self.m
+        m.resolve_key = lambda p, c: "k"
+        m._request = lambda *a, **k: {"data": [{"id": "poolside/laguna-xs-2.1"},
+                                               {"id": "openai/gpt-oss-120b"}]}
+        m.ask = lambda cfg, roles, creds, p, *a, **k: {
+            "name": p["model"], "ok": True,
+            "elapsed": 1.0 if "laguna" in p["model"] else 30.0}
+        best, _ = m.find_replacement(self._cfg(), {}, self._cfg()["panelists"][1],
+                                     5, log=lambda s: None)
+        self.assertEqual(best["model"], "openai/gpt-oss-120b")
+
+    def test_names_do_not_end_in_punctuation(self):
+        self.assertEqual(self.m._short_name("poolside/laguna-xs-2.1", set()), "laguna-xs-2")

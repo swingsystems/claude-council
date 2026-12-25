@@ -124,10 +124,18 @@ def record_outcomes(results: list) -> None:
             if r["ok"]:
                 entry["ok"] += 1
                 entry["latencies"] = (entry["latencies"] + [r["elapsed"]])[-20:]
+                entry["streak"] = 0
+                entry.pop("last_error", None)
             else:
                 kind = classify_error(r.get("error", ""))
                 entry["errors"][kind] = entry["errors"].get(kind, 0) + 1
                 entry["last_error"] = r.get("error", "")[:200]
+                # Busy or mis-keyed is not "gone": those neither grow nor
+                # reset the unavailability streak.
+                if kind in UNAVAILABLE_KINDS:
+                    entry["streak"] = entry.get("streak", 0) + 1
+                else:
+                    entry.setdefault("streak", 0)
         save_json(HEALTH_PATH, health)
     except Exception:
         pass
@@ -140,11 +148,60 @@ def classify_error(err: str) -> str:
         return "timeout"
     if "410" in err or "end of life" in err:
         return "retired"
+    # NVIDIA marks a broken deployment "DEGRADED" and answers 400. The model id
+    # is valid, so it is not a 404 -- but it cannot serve a request either.
+    if "DEGRADED" in err:
+        return "degraded"
     if "404" in err:
         return "not_found"
     if "403" in err or "401" in err:
         return "auth"
+    if ("RemoteDisconnected" in err or "Connection reset" in err
+            or "Connection refused" in err):
+        return "unreachable"
     return "other"
+
+
+# Failure kinds that mean "this model cannot be reached", as opposed to "this
+# model is busy" (overloaded, timeout) or "your key is wrong" (auth). Only these
+# count toward automatic replacement: swapping a good model because of a bad
+# key or a busy afternoon is the common mistake.
+UNAVAILABLE_KINDS = {"retired", "not_found", "degraded", "unreachable"}
+
+# Consecutive unavailable failures before a panelist is auto-replaced. A
+# retired (410) model is replaced on its first failure -- it will not return.
+AUTO_REPLACE_STREAK = 3
+
+
+def needs_replacement(entry: dict | None) -> str | None:
+    """Pure: return why a panelist should be auto-replaced, or None.
+
+    Two triggers, both about AVAILABILITY -- never speed, never keys:
+      - retired: the most recent failure was a 410 / end-of-life.
+      - consistently unavailable: AUTO_REPLACE_STREAK failures in a row that
+        were not_found / degraded / unreachable.
+    Health files written before the streak counter existed have no `streak`;
+    for those, fall back to the lifetime record: below the reliability floor
+    with an unavailable kind as the dominant failure.
+    """
+    if not entry or not entry.get("attempts"):
+        return None
+    last = entry.get("last_error")
+    last_kind = classify_error(last) if last else None
+    if last_kind == "retired":
+        return "retired"
+    if "streak" in entry:
+        if entry["streak"] >= AUTO_REPLACE_STREAK:
+            return f"unavailable {entry['streak']} runs in a row ({last_kind})"
+        return None
+    errors = entry.get("errors") or {}
+    if not errors or entry["attempts"] < MIN_ATTEMPTS:
+        return None
+    rate = entry.get("ok", 0) / entry["attempts"]
+    top = max(errors, key=errors.get)
+    if rate < RELIABILITY_FLOOR and top in UNAVAILABLE_KINDS:
+        return f"{rate*100:.0f}% success, mostly {top}"
+    return None
 
 
 def load_creds() -> dict:
@@ -312,6 +369,23 @@ def scan_for_secrets(text: str) -> list:
                 findings.append((n, label, shown))
                 break
     return findings
+
+
+def _http_detail(exc: urllib.error.HTTPError) -> str:
+    """Body of an HTTPError, whether or not it still has a readable stream.
+
+    _post_chat re-raises 400s as a NEW HTTPError carrying the body in `msg` and
+    fp=None. Calling .read() on that raises KeyError('file') from inside
+    tempfile -- which escaped ask() (documented never to raise) and killed a
+    whole --suggest-swap probe on 2026-12-24, when one candidate answered
+    "DEGRADED function cannot be invoked".
+    """
+    try:
+        if getattr(exc, "fp", None) is not None:
+            return exc.read().decode(errors="replace")
+    except Exception:
+        pass
+    return str(getattr(exc, "msg", "") or exc)
 
 
 def _post_chat(url: str, api_key: str, payload: dict, timeout: int) -> dict:
@@ -680,7 +754,7 @@ def ask(cfg: dict, roles: dict, creds: dict, panelist: dict,
     try:
         data = _post_chat(url, key, payload, panelist.get("timeout") or timeout)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:400]
+        detail = _http_detail(exc)[:400]
         hint = ""
         if exc.code == 404 and not detail.strip():
             hint = (f"  (empty 404 on a {len(prompt)}-char prompt usually means the "
@@ -925,7 +999,12 @@ def cmd_health(cfg: dict, creds: dict, timeout: int) -> int:
             print("  This model is gone. It MUST be replaced.")
         elif top == "auth":
             print("  Key problem, not the model. Run --diagnose-key.")
-        print(f"  Find replacements:  council.py --suggest-swap {name}")
+        why_auto = needs_replacement(s)
+        if why_auto:
+            print(f"  Auto-replace will swap it before the next review ({why_auto}),"
+                  f" or now:  council.py --auto-replace")
+        else:
+            print(f"  Find replacements:  council.py --suggest-swap {name}")
     return 1
 
 
@@ -1027,24 +1106,34 @@ def cmd_autopanel(cfg: dict, creds: dict, timeout: int, apply: bool = False) -> 
     return 0
 
 
-def cmd_suggest_swap(cfg: dict, creds: dict, name: str, timeout: int) -> int:
-    """Probe alternative models for a panelist and rank them by measured latency."""
-    target = next((p for p in cfg["panelists"] if p["name"] == name), None)
-    if not target:
-        sys.exit(f"No panelist named '{name}'.")
+def find_replacement(cfg: dict, creds: dict, target: dict, timeout: int,
+                     in_use: set | None = None, log=print) -> tuple:
+    """Probe the target's provider for a working substitute.
+
+    Returns (best, results): `best` is the chosen probe result or None. Never
+    raises on a single bad candidate -- one DEGRADED model must not sink the
+    other fifteen probes, which is exactly what happened on 2026-12-24.
+
+    Choice rule: a model that answered the real probe, from a vendor NOT
+    already seated if one answered, fastest first. Lineage diversity beats
+    speed for the same reason seat_from_probes gives: five seats from one
+    vendor is one opinion wearing five hats. Speed favours small models (see
+    seat_from_probes), so the result is still a proposal in spirit; the
+    replacement history in health.json is what makes it auditable.
+    """
     provider = provider_of(cfg, target)
     key = resolve_key(provider, creds)
     if not key:
-        sys.exit(f"No key for provider '{target['provider']}'.")
-
-    print(f"Current: {name} -> {target['model']} (role: {target.get('role','custom')})")
-    print("Fetching catalog...")
+        log(f"  No key for provider '{target['provider']}'.")
+        return None, []
     try:
         data = _request(provider["base_url"].rstrip("/") + "/models", key, timeout)
     except Exception as exc:
-        sys.exit(f"Could not list models: {exc}")
+        log(f"  Could not list models: {exc}")
+        return None, []
 
-    in_use = {p["model"] for p in cfg["panelists"]}
+    if in_use is None:
+        in_use = {p["model"] for p in cfg["panelists"]}
     health = load_health()
     dead = set(health.get("unavailable", []))
 
@@ -1071,55 +1160,182 @@ def cmd_suggest_swap(cfg: dict, creds: dict, name: str, timeout: int) -> int:
     cands.sort(key=rank)
     cands = cands[:16]
     if not cands:
-        sys.exit("No candidate models found.")
+        log("  No candidate models found.")
+        return None, []
     if dead:
-        print(f"(skipping {len(dead)} models known to be unavailable)")
+        log(f"  (skipping {len(dead)} models known to be unavailable)")
 
-    print(f"Probing {len(cands)} candidates on a REAL prompt...\n")
-    probe = PROBE_PROMPT
+    log(f"  Probing {len(cands)} candidates on a REAL prompt...")
     results = []
     with ThreadPoolExecutor(max_workers=min(len(cands), 6)) as pool:
         futs = {pool.submit(ask, cfg, {"roles": {}}, creds,
                             {**target, "name": mid, "model": mid,
                              "lens": "You are a test probe.", "lens_label": "probe"},
-                            probe, 60, 1200): mid for mid in cands}
+                            PROBE_PROMPT, 60, 1200): mid for mid in cands}
         for f in as_completed(futs):
-            results.append(f.result())
-
-    ok = sorted([r for r in results if r["ok"]], key=lambda r: r["elapsed"])
-    bad = [r for r in results if not r["ok"]]
-    for r in ok:
-        vendor = r["model"].split("/")[0]
-        note = "  (new vendor)" if vendor not in seated_vendors else ""
-        print(f"  OK    {r['elapsed']:>6.1f}s  {r['model']}{note}")
-    for r in bad:
-        print(f"  FAIL          -  {r['name']}: {r['error'][:80]}")
+            mid = futs[f]
+            try:
+                r = dict(f.result())
+            except Exception as exc:          # belt and braces: ask() should not raise
+                r = {"name": mid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            r["model"] = mid
+            results.append(r)
 
     # Persist the dead ones so later runs do not pay for them again.
-    newly_dead = [r["name"] for r in bad if "404" in r.get("error", "")]
+    newly_dead = [r["model"] for r in results if not r["ok"]
+                  and classify_error(r.get("error", "")) in
+                  {"not_found", "retired", "degraded"}]
     if newly_dead:
-        health.setdefault("unavailable", [])
-        health["unavailable"] = sorted(set(health["unavailable"]) | set(newly_dead))
+        health = load_health()
+        health["unavailable"] = sorted(set(health.get("unavailable", []))
+                                       | set(newly_dead))
         save_json(HEALTH_PATH, health)
-        print(f"\n  ({len(newly_dead)} catalogued but not served -- recorded, "
-              f"will be skipped next time)")
 
-    if not ok:
+    # Order: not-small before small, then new vendor before seated, then speed.
+    # Size comes first because the first live auto-replace (2026-12-24) seated
+    # poolside/laguna-xs-2.1 as the ARCHITECTURE reviewer: fastest, new vendor,
+    # and an "xs" model. A tiny reviewer from a new lineage adds a voice, not a
+    # perspective. The size test is a name heuristic, used only to ORDER
+    # working candidates -- a small model is still seated if nothing else
+    # answered.
+    ok = sorted([r for r in results if r["ok"]],
+                key=lambda r: (looks_small(r["model"]),
+                               r["model"].split("/")[0] in seated_vendors,
+                               r["elapsed"]))
+    best = ok[0] if ok else None
+    return best, results
+
+
+def looks_small(model: str) -> bool:
+    """Heuristic: does the model id advertise itself as a small model?
+
+    True for size words (mini, nano, xs, ...) or a parameter count under 30B
+    written as `-8b`, `_3b`, `7b-` and so on. Mixture-of-experts ids like
+    `550b-a55b` count by the total, so they are not small.
+    """
+    low = model.lower().split("/")[-1]
+    # Whole tokens only: "minimax" must not match "mini".
+    tokens = set(re.split(r"[-_.:]", low))
+    if tokens & {"xs", "mini", "nano", "tiny", "small", "lite", "micro"}:
+        return True
+    sizes = [float(n) for n in re.findall(r"(?<![a-z\d.])(\d+(?:\.\d+)?)b(?![a-z])", low)]
+    return bool(sizes) and max(sizes) < 30
+
+
+def _short_name(model: str, taken: set) -> str:
+    """A panelist name derived from a model id, unique within `taken`."""
+    base = model.split("/")[-1].split(":")[0][:12].rstrip(".-_") or "panelist"
+    name, i = base, 2
+    while name in taken:
+        name = f"{base[:10]}{i}"
+        i += 1
+    return name
+
+
+def auto_replace(cfg: dict, creds: dict, timeout: int, log=print,
+                 finder=None) -> list:
+    """Replace retired or consistently unavailable panelists in config.json.
+
+    Runs before a review (unless disabled) so the review gets a full panel
+    instead of printing a one-seat result that still LOOKS like a review --
+    the 2026-09-10 and 2026-12-24 failure. Only availability triggers it (see
+    needs_replacement); slow, overloaded and mis-keyed panelists are reported
+    by --health but never swapped automatically.
+
+    The replacement keeps the seat's role, provider, timeout and max_tokens,
+    drops model-specific extra_body, gets a new name (so health history starts
+    clean), and is logged to health.json["replacements"]. Only PROBE_PROMPT
+    is sent to candidates -- never the user's review content.
+
+    Returns the list of replacements made. `finder` is injectable for tests.
+    """
+    finder = finder or find_replacement
+    stats = load_health().get("panelists", {})
+    todo = [(p, needs_replacement(stats.get(p["name"])))
+            for p in cfg["panelists"] if p.get("enabled", True)]
+    todo = [(p, why) for p, why in todo if why]
+    if not todo:
+        return []
+
+    in_use = {p["model"] for p in cfg["panelists"]}
+    taken = {p["name"] for p in cfg["panelists"]}
+    done = []
+    for target, why in todo:
+        log(f"AUTO-REPLACE '{target['name']}' ({target['model']}): {why}")
+        best, probed = finder(cfg, creds, target, timeout, in_use=in_use, log=log)
+        if not best:
+            log(f"  No working replacement found; '{target['name']}' left as is.")
+            continue
+        taken.discard(target["name"])
+        new = {k: v for k, v in target.items() if k != "extra_body"}
+        new["model"] = best["model"]
+        new["name"] = _short_name(best["model"], taken)
+        taken.add(new["name"])
+        in_use.add(best["model"])
+        cfg["panelists"] = [new if p is target else p for p in cfg["panelists"]]
+        rec = {"when": time.strftime("%Y-%m-%d %H:%M"), "seat_role": target.get("role"),
+               "old_name": target["name"], "old_model": target["model"],
+               "new_name": new["name"], "new_model": new["model"],
+               "reason": why, "probe_seconds": best.get("elapsed")}
+        done.append(rec)
+        log(f"  -> {new['name']} ({new['model']}, {best.get('elapsed')}s probe)")
+        others = [r["model"] for r in probed if r.get("ok") and r["model"] != best["model"]]
+        if others:
+            log(f"     other working candidates: {', '.join(others[:6])}")
+
+    if done:
+        save_json(CONFIG_PATH, cfg)
+        health = load_health()
+        health.setdefault("replacements", []).extend(done)
+        gone = {d["old_model"] for d in done
+                if d["reason"] == "retired" or "not_found" in d["reason"]}
+        health["unavailable"] = sorted(set(health.get("unavailable", [])) | gone)
+        save_json(HEALTH_PATH, health)
+    return done
+
+
+def cmd_auto_replace(cfg: dict, creds: dict, timeout: int) -> int:
+    done = auto_replace(cfg, creds, timeout)
+    if not done:
+        print("No panelist is retired or consistently unavailable. Nothing replaced.")
+        return 0
+    print(f"\nReplaced {len(done)} panelist(s); config written to {CONFIG_PATH}.")
+    return 0
+
+
+def cmd_suggest_swap(cfg: dict, creds: dict, name: str, timeout: int) -> int:
+    """Probe alternative models for a panelist and rank them by measured latency."""
+    target = next((p for p in cfg["panelists"] if p["name"] == name), None)
+    if not target:
+        sys.exit(f"No panelist named '{name}'.")
+
+    print(f"Current: {name} -> {target['model']} (role: {target.get('role','custom')})")
+    best, results = find_replacement(cfg, creds, target, timeout)
+    seated_vendors = {p["model"].split("/")[0] for p in cfg["panelists"]
+                      if "/" in p["model"]}
+    ok = sorted([r for r in results if r["ok"]], key=lambda r: r["elapsed"])
+    for r in ok:
+        note = "  (new vendor)" if r["model"].split("/")[0] not in seated_vendors else ""
+        print(f"  OK    {r['elapsed']:>6.1f}s  {r['model']}{note}")
+    for r in results:
+        if not r["ok"]:
+            print(f"  FAIL          -  {r['model']}: {r.get('error', '')[:80]}")
+
+    if not best:
         print("\nNo working replacement found in this sample. Re-run to probe "
               "further into the catalog -- dead models are now skipped.")
         return 1
 
-    if ok:
-        best = ok[0]
-        print(f"\nSuggested replacement: {best['model']} ({best['elapsed']}s)")
-        print("Apply with:\n")
-        newpl = [dict(p) for p in cfg["panelists"]]
-        for p in newpl:
-            if p["name"] == name:
-                p["model"] = best["model"]
-                p.pop("extra_body", None)   # model-specific; may not apply
-        print("  echo '" + json.dumps({"panelists": newpl}) +
-              "' | council.py --configure")
+    print(f"\nSuggested replacement: {best['model']} ({best['elapsed']}s)")
+    print("Apply with:\n")
+    newpl = [dict(p) for p in cfg["panelists"]]
+    for p in newpl:
+        if p["name"] == name:
+            p["model"] = best["model"]
+            p.pop("extra_body", None)   # model-specific; may not apply
+    print("  echo '" + json.dumps({"panelists": newpl}) +
+          "' | council.py --configure")
+    print("\nOr let the council do it: council.py --auto-replace")
     return 0
 
 
@@ -1564,6 +1780,12 @@ def main() -> int:
                     help="reliability per panelist + swap recommendations")
     ap.add_argument("--suggest-swap", metavar="PANELIST",
                     help="probe replacement models for a panelist")
+    ap.add_argument("--auto-replace", action="store_true",
+                    help="replace retired or consistently unavailable panelists "
+                         "now, and write config.json")
+    ap.add_argument("--no-auto-replace", action="store_true",
+                    help="do not auto-replace dead panelists before this review "
+                         "(config: \"auto_replace\": false disables it always)")
     args = ap.parse_args()
 
     ensure_home()
@@ -1593,6 +1815,8 @@ def main() -> int:
         return cmd_health(cfg, creds, timeout)
     if args.suggest_swap:
         return cmd_suggest_swap(cfg, creds, args.suggest_swap, timeout)
+    if args.auto_replace:
+        return cmd_auto_replace(cfg, creds, timeout)
 
     panel = select_panel(cfg, args.only)
     panel = apply_role_override(panel, args.roles, roles)
@@ -1635,6 +1859,18 @@ def main() -> int:
     if findings:
         print(f"WARNING: dispatching {len(findings)} possible secret(s) to "
               f"{len(panel)} providers (--allow-secrets).", file=sys.stderr)
+
+    # Heal the panel before dispatch so this review runs with full seats. Skipped
+    # under --only: the caller named specific seats, and renaming one mid-run
+    # would silently drop it from their selection.
+    if (cfg.get("auto_replace", True) and not args.no_auto_replace
+            and not args.only):
+        done = auto_replace(cfg, creds, timeout,
+                            log=lambda m: print(m, file=sys.stderr))
+        if done:
+            panel = apply_role_override(select_panel(cfg, None), args.roles, roles)
+            print(f"({len(done)} panelist(s) auto-replaced before this review; "
+                  f"see health.json replacements)\n", file=sys.stderr)
 
     return cmd_ask(cfg, roles, creds, panel, prompt, timeout)
 
