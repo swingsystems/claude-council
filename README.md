@@ -3,8 +3,8 @@
 **Cross-vendor code review for Claude Code.** Send a diff to five different models at once — each
 with a different review role — and get back consensus, disagreement, and a synthesis.
 
-Works with **any OpenAI-compatible endpoint**: NVIDIA NIM, OpenAI, Together, OpenRouter, Zhipu, or
-a local vLLM. No dependencies, no vendor lock-in, no CLI wrappers.
+Works with **any OpenAI-compatible endpoint**: NVIDIA NIM, OpenAI, Google AI Studio (Gemini), Groq,
+Mistral, Cerebras, OpenRouter, Together, Zhipu, or a local vLLM. No dependencies, no vendor lock-in, no CLI wrappers.
 
 ![Council configuration UI — keys and live model probing](docs/img/ui-keys-models.jpg)
 
@@ -143,6 +143,18 @@ models from one lab and you are definitely not.
 Nine ship by default: `correctness`, `architecture`, `security`, `regression`, `performance`,
 `simplicity`, `data-integrity`, `product`, `generalist`.
 
+Five more are for **strategy questions** — trading rules, capital allocation, parameter changes —
+where a "security engineer" lens is the wrong domain: `status-quo-defender`, `overfitting-sceptic`,
+`evidence-auditor`, `risk-of-ruin`, `execution-realist`. They are built to disagree with each
+other. Use them for one run without touching your config:
+
+```bash
+council.py --roles status-quo-defender,overfitting-sceptic,evidence-auditor,risk-of-ruin,execution-realist \
+           --prompt-file proposal.md
+```
+
+A list shorter than the panel cycles; an unknown role fails loudly.
+
 **Distinct roles are the whole design.** Five models given the same generic *"review this"* prompt
 converge on the same shallow findings. Five models given five *different* questions find five
 different classes of defect. Edit `~/.claude/council/roles.json` to customize.
@@ -194,6 +206,32 @@ Two independent failure modes, because they need different responses:
 `--suggest-swap <panelist>` probes candidates, ranks by measured latency, prefers vendors not
 already seated, and prints the exact command to apply. It never edits your config.
 
+### Auto-replace
+
+Models on free gateways retire roughly monthly, and a review that gets one answer from five
+seats still prints like a review. So before every review, panelists that are **gone** are
+replaced automatically:
+
+- **retired** (HTTP 410) — replaced on the first failure
+- **not found, degraded, or unreachable** — replaced after 3 failures in a row
+
+Busy (429, 503, 529, timeouts), mis-keyed (401/403) and unpaid (402) panelists are **never**
+auto-replaced: swapping a good model because of a bad key or a busy afternoon is the common
+mistake. `--health` says when a seat qualifies.
+
+The search sends only a fixed test prompt — never your review content — to the seat's own
+provider first, then every other provider that has a key and is free to probe. NVIDIA and
+OpenRouter's `:free` models are free by default; any other provider must set `"free": true`, so a
+paid catalog is never probed blind. Candidates are ranked: not small first, then a lineage not
+already seated, then speed. The replacement keeps the seat's role and limits, gets a new name, and
+is logged to `health.json["replacements"]`.
+
+Turn it off for one run with `--no-auto-replace`, always with `"auto_replace": false` in
+config. It is skipped under `--only`. Run it on demand with `--auto-replace`.
+
+`--autopanel` builds a whole panel the same way: probe live models on a real prompt, seat one per
+lineage. Dry run by default; `--autopanel --apply` writes it.
+
 **Read the cause before swapping.** A slow panelist running `reasoning_effort: high` is usually a
 bad setting, not a bad model.
 
@@ -224,6 +262,9 @@ council.py --show                   # current panel and where each key resolves
 council.py --check                  # liveness probe, ~8 tokens per panelist
 council.py --health                 # reliability + recommendations
 council.py --suggest-swap NAME      # probe replacements for a panelist
+council.py --auto-replace           # replace retired / unreachable panelists now
+council.py --autopanel [--apply]    # discover a working panel from live models
+council.py --roles R1,R2,...        # override roles for one run
 council.py --list-models            # authoritative model IDs from the API
 council.py --list-roles             # available review roles
 council.py --set-key PROVIDER       # store a key (reads stdin, never argv)
