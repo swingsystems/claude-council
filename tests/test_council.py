@@ -605,6 +605,16 @@ class AutoReplaceTests(unittest.TestCase):
         self.assertEqual(c("HTTP 400: DEGRADED function cannot be invoked"), "degraded")
         self.assertEqual(c("RemoteDisconnected: Remote end closed"), "unreachable")
         self.assertEqual(c("HTTP 410: end of life"), "retired")
+        self.assertEqual(c("HTTP 503: This model is currently experiencing high demand"),
+                         "overloaded")
+        self.assertEqual(c("HTTP 429: You exceeded your current quota"), "rate_limited")
+
+    def test_quota_and_demand_errors_never_trigger_replacement(self):
+        for err in ("HTTP 429: You exceeded your current quota",
+                    "HTTP 503: experiencing high demand"):
+            self._fail("g", err, 10)
+            self.assertIsNone(self.m.needs_replacement(
+                self.m.load_health()["panelists"]["g"]), err)
 
     # -- when to replace
     def test_retired_is_replaced_on_the_first_failure(self):

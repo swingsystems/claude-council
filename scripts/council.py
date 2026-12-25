@@ -148,8 +148,15 @@ def record_outcomes(results: list) -> None:
 
 
 def classify_error(err: str) -> str:
-    if "529" in err or "verloaded" in err:
+    # 503 "high demand" / UNAVAILABLE is Gemini's spelling of overloaded: the
+    # model exists and will come back. Filed as "other" until 2026-12-25.
+    if ("529" in err or "verloaded" in err or "HTTP 503" in err
+            or "high demand" in err):
         return "overloaded"
+    # 429 is a quota or rate limit on OUR account (Gemini Pro's free quota is
+    # zero), not the model being gone -- never grounds for auto-replacement.
+    if "HTTP 429" in err or "exceeded your current quota" in err:
+        return "rate_limited"
     if "timed out" in err or "timeout" in err.lower():
         return "timeout"
     if "410" in err or "end of life" in err:
@@ -460,6 +467,12 @@ PROBE_PROMPT = (
 # Measured on OpenRouter 2026-09-10: four returned EMPTY content at 700 tokens
 # while spending 2,100-2,400 on hidden reasoning, and answered in 3-10s at 3,000.
 FREE_TIER_TOKENS = 3000
+
+# Token budget for liveness/quality probes. Was 1200 until 2026-12-25, when
+# gemini-4-helium "failed" every probe: it spent ~2,500 tokens thinking and
+# returned a few characters at 1200, but gave correct answers in 12-22s at a
+# larger budget. A probe that starves thinking models rejects good reviewers.
+PROBE_TOKENS = 4000
 
 
 def is_free(model: str) -> bool:
@@ -1118,7 +1131,7 @@ def cmd_autopanel(cfg: dict, creds: dict, timeout: int, apply: bool = False) -> 
                 ask, cfg, {"roles": {}}, creds,
                 {"name": mid, "model": mid, "provider": pname,
                  "lens": "You are a test probe.", "lens_label": "probe"},
-                PROBE_PROMPT, 45, 1200): mid for mid in cands}
+                PROBE_PROMPT, 45, PROBE_TOKENS): mid for mid in cands}
             for f in as_completed(futs):
                 # The model id comes from the futures map, not the result: a
                 # failed ask() does not always carry one, and losing the id is
@@ -1259,7 +1272,7 @@ def find_replacement(cfg: dict, creds: dict, target: dict, timeout: int,
         futs = {pool.submit(ask, cfg, {"roles": {}}, creds,
                             {**base, "provider": pname, "name": mid, "model": mid,
                              "lens": "You are a test probe.", "lens_label": "probe"},
-                            PROBE_PROMPT, 60, 1200): (pname, mid)
+                            PROBE_PROMPT, 60, PROBE_TOKENS): (pname, mid)
                 for pname, mid in jobs}
         for f in as_completed(futs):
             pname, mid = futs[f]
