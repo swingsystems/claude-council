@@ -486,6 +486,25 @@ def provider_order(cfg: dict) -> list:
     return ordered + [n for n in configured if n not in ordered]
 
 
+# Providers whose catalog is free to probe unless config says otherwise. Any
+# other provider must opt in with "free": true -- probing a paid catalog blind
+# bills for every candidate, and picks the CHEAPEST-looking fast model for it.
+FREE_BY_DEFAULT = {"nvidia", "openrouter"}
+
+
+def dead_key(provider_name: str, model: str) -> str:
+    """How a dead model is recorded in health.json["unavailable"].
+
+    Death is per GATEWAY, not per model: NVIDIA retired openai/gpt-oss-120b
+    while Groq still serves the very same id. Entries were bare ids when only
+    NVIDIA and OpenRouter existed, so those two keep bare ids (the file stays
+    readable both ways); every other provider is recorded as "provider:model".
+    """
+    if provider_name in FREE_BY_DEFAULT:
+        return model
+    return f"{provider_name}:{model}"
+
+
 def candidate_models(catalog: list, provider_name: str, *, dead: set,
                      in_use: set) -> list:
     """Chat models worth probing from one provider's catalog.
@@ -502,7 +521,7 @@ def candidate_models(catalog: list, provider_name: str, *, dead: set,
     out = []
     for entry in catalog:
         mid = entry.get("id") if isinstance(entry, dict) else str(entry)
-        if not mid or mid in dead or mid in in_use:
+        if not mid or dead_key(provider_name, mid) in dead or mid in in_use:
             continue
         if any(t in mid.lower() for t in NON_CHAT):
             continue
@@ -573,10 +592,36 @@ def lineage_of(panelist: dict) -> str:
     """
     if panelist.get("lineage"):
         return panelist["lineage"]
-    model = panelist.get("model", "")
+    model = panelist.get("model", "").lower()
     if "/" in model:
-        return model.split("/")[0].lower()
+        vendor = model.split("/")[0]
+        return _VENDOR_ALIASES.get(vendor, vendor)
+    # No vendor prefix: Gemini, Mistral, Cerebras and Groq serve bare ids
+    # ("llama-4-scout-17b", "gpt-oss-120b"). Falling back to the PROVIDER name
+    # would count a Llama on Cerebras as a "cerebras" lineage -- a new voice on
+    # paper, the same Meta model in fact.
+    for prefix, lineage in _FAMILY_PREFIXES:
+        if model.startswith(prefix):
+            return lineage
     return panelist.get("provider", "unknown").lower()
+
+
+# Two spellings of one lab, across gateways.
+_VENDOR_ALIASES = {"mistralai": "mistral", "meta-llama": "meta",
+                   "moonshot": "moonshotai", "zhipuai": "z-ai", "thudm": "z-ai"}
+
+# Model-family prefixes for ids that carry no vendor. Order matters only where
+# one prefix contains another; none do today.
+_FAMILY_PREFIXES = (
+    ("gpt-", "openai"), ("o1", "openai"), ("o3", "openai"), ("o4", "openai"),
+    ("gemini", "google"), ("gemma", "google"),
+    ("llama", "meta"),
+    ("mistral", "mistral"), ("magistral", "mistral"), ("codestral", "mistral"),
+    ("devstral", "mistral"), ("ministral", "mistral"), ("pixtral", "mistral"),
+    ("qwen", "qwen"), ("qwq", "qwen"),
+    ("deepseek", "deepseek-ai"), ("kimi", "moonshotai"), ("glm", "z-ai"),
+    ("claude", "anthropic"),
+)
 
 
 def lineage_groups(panel: list) -> dict:
@@ -1069,7 +1114,7 @@ def cmd_autopanel(cfg: dict, creds: dict, timeout: int, apply: bool = False) -> 
                 r["model"], r["provider"] = mid, pname
                 probed.append(r)
                 if not r.get("ok"):
-                    dead.add(mid)
+                    dead.add(dead_key(pname, mid))
 
     ok = [r for r in probed if r["ok"]]
     print(f"\n  {len(ok)} of {len(probed)} answered a real prompt")
@@ -1106,83 +1151,112 @@ def cmd_autopanel(cfg: dict, creds: dict, timeout: int, apply: bool = False) -> 
     return 0
 
 
+# Per-provider probe caps: the target's own provider is searched widest; each
+# other provider gets a smaller sample so a replacement does not burn a free
+# tier's daily allowance (OpenRouter: 50 requests a day at zero balance).
+OWN_PROVIDER_PROBES = 12
+OTHER_PROVIDER_PROBES = 6
+
+
+def probe_eligible(name: str, provider: dict) -> bool:
+    """Whether an automatic search may probe this provider's catalog."""
+    return bool(provider.get("free", name in FREE_BY_DEFAULT))
+
+
 def find_replacement(cfg: dict, creds: dict, target: dict, timeout: int,
                      in_use: set | None = None, log=print) -> tuple:
-    """Probe the target's provider for a working substitute.
+    """Probe for a working substitute: the target's provider, then the others.
 
-    Returns (best, results): `best` is the chosen probe result or None. Never
-    raises on a single bad candidate -- one DEGRADED model must not sink the
-    other fifteen probes, which is exactly what happened on 2026-12-24.
+    Returns (best, results). Every result carries `model` and `provider`;
+    `best` is the chosen one or None. Never raises on a single bad candidate --
+    one DEGRADED model must not sink the other probes, which is exactly what
+    happened on 2026-12-24.
 
-    Choice rule: a model that answered the real probe, from a vendor NOT
-    already seated if one answered, fastest first. Lineage diversity beats
-    speed for the same reason seat_from_probes gives: five seats from one
-    vendor is one opinion wearing five hats. Speed favours small models (see
-    seat_from_probes), so the result is still a proposal in spirit; the
+    Where it looks: the target's own provider first, then every other
+    provider in `provider_order` that has a key and is probe_eligible (free).
+    Searching only the target's provider meant an NVIDIA seat could only ever
+    be replaced by another NVIDIA model -- the 2026-12-24 run filled two dead
+    seats from one gateway and seated two Nemotrons, one vote counted twice.
+
+    Choice rule: not small first, then a lineage not already seated, then
+    speed. Lineage diversity beats speed for the same reason seat_from_probes
+    gives: five seats from one vendor is one opinion wearing five hats. Speed
+    favours small models, so the result is still a proposal in spirit; the
     replacement history in health.json is what makes it auditable.
     """
-    provider = provider_of(cfg, target)
-    key = resolve_key(provider, creds)
-    if not key:
-        log(f"  No key for provider '{target['provider']}'.")
-        return None, []
-    try:
-        data = _request(provider["base_url"].rstrip("/") + "/models", key, timeout)
-    except Exception as exc:
-        log(f"  Could not list models: {exc}")
-        return None, []
-
     if in_use is None:
         in_use = {p["model"] for p in cfg["panelists"]}
-    health = load_health()
-    dead = set(health.get("unavailable", []))
+    dead = set(load_health().get("unavailable", []))
+    seated = {lineage_of(p) for p in cfg["panelists"]
+              if p.get("enabled", True) and p is not target
+              and p.get("model") != target.get("model")}
+    MODERN = ("nemotron-3", "kimi", "deepseek", "minimax", "qwen3", "qwen4",
+              "gpt-oss", "llama-4", "mistral-large", "mistral-medium", "glm",
+              "gemini-3", "gemini-2.5", "phi-4", "granite-4")
 
-    cands = [m["id"] for m in data.get("data", [])
-             if not any(t in m["id"].lower() for t in NON_CHAT)
-             and m["id"] not in in_use and m["id"] not in dead]
+    own = target.get("provider")
+    order = [own] + [n for n in provider_order(cfg) if n != own]
+    jobs = []                                   # (provider name, model id)
+    for pname in order:
+        provider = cfg.get("providers", {}).get(pname)
+        if not provider:
+            continue
+        if pname != own and not probe_eligible(pname, provider):
+            continue
+        key = resolve_key(provider, creds)
+        if not key:
+            log(f"  {pname}: no key -- skipped")
+            continue
+        try:
+            data = _request(provider["base_url"].rstrip("/") + "/models", key, timeout)
+        except Exception as exc:
+            log(f"  {pname}: could not list models ({exc})")
+            continue
+        cands = candidate_models(data.get("data", []), pname,
+                                 dead=dead, in_use=in_use)
 
-    # The catalog lists models the gateway does not actually serve -- they 404
-    # with "Function not found". Probing is the only way to know, so bias the
-    # sample toward models that look current and away from the long tail of
-    # older ones, then remember whatever turns out to be dead.
-    seated_vendors = {m.split("/")[0] for m in in_use if "/" in m}
-    MODERN = ("nemotron-3", "kimi", "deepseek", "minimax", "qwen3", "gpt-oss",
-              "llama-4", "mistral-large", "glm", "phi-4", "granite-3")
+        # The catalog lists models the gateway does not actually serve -- they
+        # 404 with "Function not found". Probing is the only way to know, so
+        # bias the sample toward models that look current and from a new
+        # lineage, then remember whatever turns out to be dead.
+        def rank(mid: str, pname=pname) -> tuple:
+            low = mid.lower()
+            return (0 if any(t in low for t in MODERN) else 1,
+                    lineage_of({"model": mid, "provider": pname}) in seated,
+                    looks_small(mid), mid)
 
-    def rank(mid: str) -> tuple:
-        low = mid.lower()
-        return (
-            0 if any(t in low for t in MODERN) else 1,   # current-generation first
-            0 if mid.split("/")[0] not in seated_vendors else 1,  # vendor diversity
-            mid,
-        )
+        cands.sort(key=rank)
+        cap = OWN_PROVIDER_PROBES if pname == own else OTHER_PROVIDER_PROBES
+        jobs += [(pname, mid) for mid in cands[:cap]]
 
-    cands.sort(key=rank)
-    cands = cands[:16]
-    if not cands:
+    if not jobs:
         log("  No candidate models found.")
         return None, []
     if dead:
         log(f"  (skipping {len(dead)} models known to be unavailable)")
 
-    log(f"  Probing {len(cands)} candidates on a REAL prompt...")
+    providers_used = sorted({p for p, _ in jobs})
+    log(f"  Probing {len(jobs)} candidates from {', '.join(providers_used)} "
+        f"on a REAL prompt...")
+    base = {k: v for k, v in target.items() if k != "extra_body"}
     results = []
-    with ThreadPoolExecutor(max_workers=min(len(cands), 6)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(jobs), 6)) as pool:
         futs = {pool.submit(ask, cfg, {"roles": {}}, creds,
-                            {**target, "name": mid, "model": mid,
+                            {**base, "provider": pname, "name": mid, "model": mid,
                              "lens": "You are a test probe.", "lens_label": "probe"},
-                            PROBE_PROMPT, 60, 1200): mid for mid in cands}
+                            PROBE_PROMPT, 60, 1200): (pname, mid)
+                for pname, mid in jobs}
         for f in as_completed(futs):
-            mid = futs[f]
+            pname, mid = futs[f]
             try:
                 r = dict(f.result())
             except Exception as exc:          # belt and braces: ask() should not raise
                 r = {"name": mid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            r["model"] = mid
+            r["model"], r["provider"] = mid, pname
             results.append(r)
 
     # Persist the dead ones so later runs do not pay for them again.
-    newly_dead = [r["model"] for r in results if not r["ok"]
+    newly_dead = [dead_key(r["provider"], r["model"]) for r in results if not r["ok"]
                   and classify_error(r.get("error", "")) in
                   {"not_found", "retired", "degraded"}]
     if newly_dead:
@@ -1191,7 +1265,7 @@ def find_replacement(cfg: dict, creds: dict, target: dict, timeout: int,
                                        | set(newly_dead))
         save_json(HEALTH_PATH, health)
 
-    # Order: not-small before small, then new vendor before seated, then speed.
+    # Order: not-small before small, then new lineage before seated, then speed.
     # Size comes first because the first live auto-replace (2026-12-24) seated
     # poolside/laguna-xs-2.1 as the ARCHITECTURE reviewer: fastest, new vendor,
     # and an "xs" model. A tiny reviewer from a new lineage adds a voice, not a
@@ -1200,7 +1274,7 @@ def find_replacement(cfg: dict, creds: dict, target: dict, timeout: int,
     # answered.
     ok = sorted([r for r in results if r["ok"]],
                 key=lambda r: (looks_small(r["model"]),
-                               r["model"].split("/")[0] in seated_vendors,
+                               lineage_of(r) in seated,
                                r["elapsed"]))
     best = ok[0] if ok else None
     return best, results
@@ -1242,8 +1316,8 @@ def auto_replace(cfg: dict, creds: dict, timeout: int, log=print,
     needs_replacement); slow, overloaded and mis-keyed panelists are reported
     by --health but never swapped automatically.
 
-    The replacement keeps the seat's role, provider, timeout and max_tokens,
-    drops model-specific extra_body, gets a new name (so health history starts
+    The replacement keeps the seat's role, timeout and max_tokens, takes the
+    provider the winning candidate came from, drops model-specific extra_body, gets a new name (so health history starts
     clean), and is logged to health.json["replacements"]. Only PROBE_PROMPT
     is sent to candidates -- never the user's review content.
 
@@ -1269,16 +1343,20 @@ def auto_replace(cfg: dict, creds: dict, timeout: int, log=print,
         taken.discard(target["name"])
         new = {k: v for k, v in target.items() if k != "extra_body"}
         new["model"] = best["model"]
+        new["provider"] = best.get("provider", target["provider"])
         new["name"] = _short_name(best["model"], taken)
         taken.add(new["name"])
         in_use.add(best["model"])
         cfg["panelists"] = [new if p is target else p for p in cfg["panelists"]]
         rec = {"when": time.strftime("%Y-%m-%d %H:%M"), "seat_role": target.get("role"),
                "old_name": target["name"], "old_model": target["model"],
+               "old_provider": target["provider"],
                "new_name": new["name"], "new_model": new["model"],
+               "new_provider": new["provider"],
                "reason": why, "probe_seconds": best.get("elapsed")}
         done.append(rec)
-        log(f"  -> {new['name']} ({new['model']}, {best.get('elapsed')}s probe)")
+        log(f"  -> {new['name']} ({new['provider']}/{new['model']}, "
+            f"{best.get('elapsed')}s probe)")
         others = [r["model"] for r in probed if r.get("ok") and r["model"] != best["model"]]
         if others:
             log(f"     other working candidates: {', '.join(others[:6])}")
@@ -1287,7 +1365,7 @@ def auto_replace(cfg: dict, creds: dict, timeout: int, log=print,
         save_json(CONFIG_PATH, cfg)
         health = load_health()
         health.setdefault("replacements", []).extend(done)
-        gone = {d["old_model"] for d in done
+        gone = {dead_key(d["old_provider"], d["old_model"]) for d in done
                 if d["reason"] == "retired" or "not_found" in d["reason"]}
         health["unavailable"] = sorted(set(health.get("unavailable", [])) | gone)
         save_json(HEALTH_PATH, health)
@@ -1311,27 +1389,28 @@ def cmd_suggest_swap(cfg: dict, creds: dict, name: str, timeout: int) -> int:
 
     print(f"Current: {name} -> {target['model']} (role: {target.get('role','custom')})")
     best, results = find_replacement(cfg, creds, target, timeout)
-    seated_vendors = {p["model"].split("/")[0] for p in cfg["panelists"]
-                      if "/" in p["model"]}
+    seated = {lineage_of(p) for p in cfg["panelists"] if p is not target}
     ok = sorted([r for r in results if r["ok"]], key=lambda r: r["elapsed"])
     for r in ok:
-        note = "  (new vendor)" if r["model"].split("/")[0] not in seated_vendors else ""
-        print(f"  OK    {r['elapsed']:>6.1f}s  {r['model']}{note}")
+        note = "  (new lineage)" if lineage_of(r) not in seated else ""
+        print(f"  OK    {r['elapsed']:>6.1f}s  {r['provider']}/{r['model']}{note}")
     for r in results:
         if not r["ok"]:
-            print(f"  FAIL          -  {r['model']}: {r.get('error', '')[:80]}")
+            print(f"  FAIL          -  {r['provider']}/{r['model']}: "
+                  f"{r.get('error', '')[:80]}")
 
     if not best:
         print("\nNo working replacement found in this sample. Re-run to probe "
               "further into the catalog -- dead models are now skipped.")
         return 1
 
-    print(f"\nSuggested replacement: {best['model']} ({best['elapsed']}s)")
+    print(f"\nSuggested replacement: {best['provider']}/{best['model']} "
+          f"({best['elapsed']}s)")
     print("Apply with:\n")
     newpl = [dict(p) for p in cfg["panelists"]]
     for p in newpl:
         if p["name"] == name:
-            p["model"] = best["model"]
+            p["model"], p["provider"] = best["model"], best["provider"]
             p.pop("extra_body", None)   # model-specific; may not apply
     print("  echo '" + json.dumps({"panelists": newpl}) +
           "' | council.py --configure")

@@ -725,5 +725,117 @@ class AutoReplaceTests(unittest.TestCase):
                                      5, log=lambda s: None)
         self.assertEqual(best["model"], "openai/gpt-oss-120b")
 
+    # -- searching beyond the target's own provider
+    def _multi_cfg(self):
+        cfg = self._cfg()
+        cfg["providers"].update({
+            "groq": {"base_url": "http://groq", "api_key_env": "G", "free": True},
+            "openai": {"base_url": "http://openai", "api_key_env": "O"},
+            "cerebras": {"base_url": "http://cerebras", "api_key_env": "C",
+                         "free": True},
+        })
+        return cfg
+
+    def test_other_free_providers_are_searched_and_paid_ones_are_not(self):
+        m = self.m
+        fetched = []
+        catalogs = {"http://x": [{"id": "nvidia/dead-one"}],
+                    "http://groq": [{"id": "qwen/qwen3-32b"}],
+                    "http://openai": [{"id": "gpt-9"}],
+                    "http://cerebras": []}
+        def req(url, *a, **k):
+            base = url.rsplit("/models", 1)[0]
+            fetched.append(base)
+            return {"data": catalogs[base]}
+        m._request = req
+        m.resolve_key = lambda p, c: "k"
+        m.ask = lambda cfg, roles, creds, p, *a, **k: {
+            "name": p["model"], "ok": p["model"] != "nvidia/dead-one",
+            "elapsed": 2.0, "error": "HTTP 404: Not Found"}
+        best, results = m.find_replacement(self._multi_cfg(), {},
+                                           self._cfg()["panelists"][1], 5,
+                                           log=lambda s: None)
+        self.assertEqual(best["model"], "qwen/qwen3-32b")
+        self.assertEqual(best["provider"], "groq")
+        self.assertNotIn("http://openai", fetched)   # paid: never probed blind
+        self.assertIn("http://x", fetched)           # own provider still first
+
+    def test_a_provider_without_a_key_is_skipped(self):
+        m = self.m
+        m.resolve_key = lambda p, c: None if p["api_key_env"] == "G" else "k"
+        m._request = lambda url, *a, **k: {"data": [{"id": "qwen/qwen3-big"}]
+                                           if "cerebras" in url else []}
+        m.ask = lambda cfg, roles, creds, p, *a, **k: {
+            "name": p["model"], "ok": True, "elapsed": 1.0}
+        best, _ = m.find_replacement(self._multi_cfg(), {},
+                                     self._cfg()["panelists"][1], 5, log=lambda s: None)
+        self.assertEqual(best["provider"], "cerebras")
+
+    def test_the_probe_goes_to_the_candidate_provider_without_extra_body(self):
+        m = self.m
+        seen = []
+        m.resolve_key = lambda p, c: "k"
+        m._request = lambda url, *a, **k: {"data": [{"id": "gemini-x-pro"}]
+                                           if "groq" in url else []}
+        def ask(cfg, roles, creds, p, *a, **k):
+            seen.append(p)
+            return {"name": p["model"], "ok": True, "elapsed": 1.0}
+        m.ask = ask
+        m.find_replacement(self._multi_cfg(), {}, self._cfg()["panelists"][1], 5,
+                           log=lambda s: None)
+        self.assertEqual(seen[0]["provider"], "groq")
+        self.assertNotIn("extra_body", seen[0])
+
+    def test_auto_replace_can_move_a_seat_to_another_provider(self):
+        cfg = self._multi_cfg()
+        self.m.save_json(self.m.CONFIG_PATH, cfg)
+        self._fail("mistral", "HTTP 410: end of life")
+        finder = lambda *a, **k: ({"model": "gemini-x-pro", "provider": "groq",
+                                   "elapsed": 4.0, "ok": True}, [])
+        self.m.auto_replace(cfg, {}, 5, log=lambda m: None, finder=finder)
+        seat = next(p for p in cfg["panelists"] if p["model"] == "gemini-x-pro")
+        self.assertEqual(seat["provider"], "groq")
+        self.assertEqual(self.m.load_health()["replacements"][0]["new_provider"], "groq")
+
+    def test_openrouter_paid_models_are_never_probed(self):
+        m = self.m
+        cfg = {"providers": {"openrouter": {"base_url": "http://or",
+                                            "api_key_env": "R"}},
+               "panelists": [{"name": "a", "provider": "openrouter",
+                              "model": "x/old:free", "role": "r"}]}
+        probed = []
+        m.resolve_key = lambda p, c: "k"
+        m._request = lambda *a, **k: {"data": [{"id": "x/paid-big"},
+                                               {"id": "y/new:free"}]}
+        m.ask = lambda cfg, roles, creds, p, *a, **k: probed.append(p["model"]) or {
+            "name": p["model"], "ok": True, "elapsed": 1.0}
+        m.find_replacement(cfg, {}, cfg["panelists"][0], 5, log=lambda s: None)
+        self.assertEqual(probed, ["y/new:free"])
+
+    def test_a_model_dead_on_one_gateway_is_still_probed_on_another(self):
+        m = self.m
+        dead = {"openai/gpt-oss-120b"}                 # recorded dead on NVIDIA
+        cat = [{"id": "openai/gpt-oss-120b"}]
+        self.assertEqual(m.candidate_models(cat, "nvidia", dead=dead, in_use=set()), [])
+        self.assertEqual(m.candidate_models(cat, "groq", dead=dead, in_use=set()),
+                         ["openai/gpt-oss-120b"])
+        self.assertEqual(m.candidate_models(cat, "groq", in_use=set(),
+                                            dead={"groq:openai/gpt-oss-120b"}), [])
+
+    def test_lineage_is_inferred_for_ids_without_a_vendor_prefix(self):
+        L = lambda model, provider: self.m.lineage_of({"model": model,
+                                                       "provider": provider})
+        self.assertEqual(L("llama-4-scout-17b", "cerebras"), "meta")
+        self.assertEqual(L("meta-llama/llama-4-maverick", "groq"), "meta")
+        self.assertEqual(L("meta/llama-3.3-70b", "nvidia"), "meta")
+        self.assertEqual(L("gemini-3-pro", "google"), "google")
+        self.assertEqual(L("mistral-large-latest", "mistral"), "mistral")
+        self.assertEqual(L("mistralai/mistral-large-4", "nvidia"), "mistral")
+        self.assertEqual(L("gpt-oss-120b", "cerebras"), "openai")
+        self.assertEqual(L("openai/gpt-oss-120b", "groq"), "openai")
+        self.assertEqual(L("qwen-3-235b", "cerebras"), "qwen")
+        self.assertEqual(L("gpt-5.2", "openai"), "openai")
+        self.assertEqual(L("something-new", "acme"), "acme")
+
     def test_names_do_not_end_in_punctuation(self):
         self.assertEqual(self.m._short_name("poolside/laguna-xs-2.1", set()), "laguna-xs-2")
