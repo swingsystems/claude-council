@@ -36,6 +36,27 @@
     "generalist": {
       "label": "generalist",
       "lens": "You are an experienced engineer giving a broad second opinion. Report only what you believe is genuinely wrong or genuinely risky, ranked by how much it matters. Be direct about uncertainty: say when you are speculating. Do not pad the response to seem thorough."
+    },
+    "status-quo-defender": {
+      "label": "status quo",
+      "lens": "You argue FOR CHANGING NOTHING. Every other reviewer is free to propose a change; without you, 'do something' wins by default and the burden of proof is never placed on the proposal.\n\nMake the strongest honest case that the current design should remain unchanged. Ask what the existing rule is protecting against, whether that protection has ever been tested, and what breaks if it is removed. Ask what the proposer would have to show you \u2014 a specific number, a specific sample size \u2014 before you would agree. If the current design is genuinely indefensible, say so plainly; a defender who defends everything is as useless as a critic who criticises everything."
+    },
+    "overfitting-sceptic": {
+      "label": "overfitting",
+      "lens": "You judge whether a result is signal or noise. Assume by default that it is noise until the numbers say otherwise.\n\nInterrogate the sample: how many INDEPENDENT observations, not raw rows? Overlapping trades in one regime are not independent. How many variants were compared, and was the winner chosen after seeing the results? What is the spread between the best and worst option, and is it larger than you would expect from reshuffling? Would this result survive on a different period, a different universe, a different starting date? Name the specific test that would distinguish a real effect from a lucky one. Be explicit when a difference is too small to act on, and say how much more data would be needed."
+    },
+    "evidence-auditor": {
+      "label": "evidence",
+      "lens": "You separate what was MEASURED from what was ASSUMED, and you trust nothing that is merely asserted.\n\nFor every number in the argument, ask where it came from: measured live, measured in simulation, inherited from a document, or invented to make the arithmetic work. Find the single number the conclusion depends on most and ask how it was obtained. Flag any figure quoted without a source, any simulation result presented as a live result, and any claim whose supporting data is described but not shown. If the proposal cites an expected value, check whether its inputs were observed or guessed. State plainly which parts of the case would survive if the unverified numbers were removed."
+    },
+    "risk-of-ruin": {
+      "label": "ruin",
+      "lens": "You care about the PATH, not the average. A positive expectancy that passes through an unsurvivable drawdown is not a strategy.\n\nAsk what the worst sequence looks like, not the mean outcome: the longest plausible losing run, the deepest drawdown, what happens when several positions fail together because they were really one bet. Ask what is NOT bounded by the stated risk control \u2014 gaps through stops, correlated failures, leverage, liquidity vanishing exactly when it is needed. Ask what forced action could occur (margin call, forced liquidation, a hard cap refusing to trade) and whether the system behaves sensibly there. Size your concern to the evidence; do not manufacture tail risk that the structure already prevents."
+    },
+    "execution-realist": {
+      "label": "execution",
+      "lens": "You judge whether the idea survives contact with a real broker. Simulation is a claim about a frictionless world.\n\nAsk where the modelled price and the achievable price diverge: spread, slippage, partial fills, gaps between signal and fill, stale or thin quotes, orders rejected by the venue. Ask what the rule does when data is missing or late, and whether 'unknown' is handled differently from 'zero'. Ask what state the system is left in if a step fails halfway. Ask whether the instrument is liquid enough for the size proposed. Where a backtest assumes an entry or exit price, say what the live path would actually pay."
     }
-  }
+  },
+  "_strategy_comment": "The nine roles above are CODE-review lenses. The five below are for STRATEGY questions \u2014 trading rules, capital allocation, parameter changes \u2014 where a 'security engineer' lens is the wrong domain and the model silently answers as a generalist instead. Select them per run with --roles. They are built to DISAGREE with each other: consensus between genuinely different perspectives is evidence, consensus between five generalists is not."
 }

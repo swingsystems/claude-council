@@ -590,6 +590,40 @@ def key_source(provider: dict, creds: dict) -> str:
     return "NONE"
 
 
+def apply_role_override(panel: list, spec: str | None,
+                        roles: dict | None = None) -> list:
+    """Reassign the panel's roles for ONE run. Returns a new list.
+
+    The shipped roles are code-review lenses. Asking them a strategy question —
+    a trading rule, a capital allocation, a parameter change — puts a "security
+    engineer" in front of a problem it has no vocabulary for, and the model
+    quietly answers as a generalist instead. The observable cost on 2026-10-02:
+    four panelists converged on a change that measurement showed would have
+    halved the strategy. Four generalists agreeing is not four perspectives
+    agreeing.
+
+    Roles cycle when the spec is shorter than the panel. Falling back to each
+    panelist's configured role would mix domains and produce a review that
+    LOOKS diverse while half of it is answering the wrong question.
+
+    An unknown role name exits rather than falling back, for the same reason:
+    a silently-ignored role is indistinguishable from a working one.
+    """
+    if not spec:
+        return list(panel)
+    wanted = [r.strip() for r in str(spec).split(",") if r.strip()]
+    if not wanted:
+        return list(panel)
+    if roles:
+        known = roles.get("roles", roles)
+        for r in wanted:
+            if r not in known:
+                sys.exit(f"Unknown role '{r}'. Known: {', '.join(sorted(known))}")
+    return [{**p, "role": wanted[i % len(wanted)], "lens": None}
+            if p.get("lens") is None else {**p, "role": wanted[i % len(wanted)]}
+            for i, p in enumerate(panel)]
+
+
 def resolve_lens(roles: dict, panelist: dict) -> tuple[str, str]:
     """Return (label, lens). An inline `lens` on the panelist wins over the role."""
     if panelist.get("lens"):
@@ -1499,6 +1533,11 @@ def main() -> int:
     ap.add_argument("--prompt-file")
     ap.add_argument("--prompt")
     ap.add_argument("--only", help="comma-separated panelist names")
+    ap.add_argument("--roles", default="",
+                    help="override panel roles for this run, comma separated "
+                         "(e.g. the strategy set: status-quo-defender,"
+                         "overfitting-sceptic,evidence-auditor,risk-of-ruin,"
+                         "execution-realist). Cycles if shorter than the panel.")
     ap.add_argument("--allow-secrets", action="store_true",
                     help="dispatch even if the prompt looks like it contains "
                          "credentials (default: refuse)")
@@ -1556,6 +1595,7 @@ def main() -> int:
         return cmd_suggest_swap(cfg, creds, args.suggest_swap, timeout)
 
     panel = select_panel(cfg, args.only)
+    panel = apply_role_override(panel, args.roles, roles)
     if args.autopanel:
         return cmd_autopanel(cfg, creds, timeout, apply=args.apply)
 

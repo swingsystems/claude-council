@@ -456,3 +456,96 @@ class TestFreeTierAndDynamicPanel(unittest.TestCase):
         seats = self.m.seat_from_probes(
             [{"model": "a/x:free", "elapsed": 30.0, "ok": False}], roles=["r1"])
         self.assertEqual(seats, [])
+
+
+class TestStrategyRolesAndPerRunOverride(unittest.TestCase):
+    """Added 2026-10-02. The nine shipped roles are all CODE-review lenses —
+    correctness, security, regression, performance, data-integrity. They were
+    being used for TRADING STRATEGY questions: should the wheel roll puts, is
+    the MA20 trail giving back too much, how should stranded cash be sized.
+
+    A "security engineer" lens has nothing to say about covered-call strike
+    selection, so the model silently abandons the role and answers as a
+    generalist. The observable cost: on an exit-rule review all four panelists
+    converged on "loosen the engage gate", and measurement showed that would
+    have HALVED the strategy. Four generalists agreeing is far weaker evidence
+    than four genuinely different perspectives agreeing.
+
+    These roles are built to DISAGREE with each other by construction, which is
+    the only thing that makes consensus informative.
+    """
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("council", SCRIPT)
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+        import json, pathlib
+        self.roles = json.loads(
+            (pathlib.Path(SCRIPT).parent.parent / "defaults" / "roles.json").read_text())
+
+    STRATEGY = ("status-quo-defender", "overfitting-sceptic", "evidence-auditor",
+                "risk-of-ruin", "execution-realist")
+
+    def test_the_strategy_roles_exist(self):
+        for r in self.STRATEGY:
+            self.assertIn(r, self.roles["roles"], f"missing role: {r}")
+
+    def test_every_role_has_a_label_and_a_lens(self):
+        for key, role in self.roles["roles"].items():
+            self.assertTrue(role.get("label"), key)
+            self.assertGreater(len(role.get("lens", "")), 120, key)
+
+    def test_the_code_roles_are_untouched(self):
+        """Adding strategy roles must not disturb code review."""
+        for r in ("correctness", "security", "regression", "performance",
+                  "data-integrity", "architecture", "simplicity", "product",
+                  "generalist"):
+            self.assertIn(r, self.roles["roles"])
+
+    def test_the_defender_is_told_to_argue_FOR_the_status_quo(self):
+        """Every other seat is free to propose change. Without one seat whose
+        job is to defend doing nothing, 'change something' wins by default."""
+        lens = self.roles["roles"]["status-quo-defender"]["lens"].lower()
+        self.assertTrue(any(w in lens for w in ("do nothing", "unchanged",
+                                                "status quo", "not change")))
+
+    def test_the_sceptic_is_told_about_sample_size(self):
+        lens = self.roles["roles"]["overfitting-sceptic"]["lens"].lower()
+        self.assertTrue(any(w in lens for w in ("sample", "noise", "overfit")))
+
+    def test_the_auditor_separates_measured_from_assumed(self):
+        lens = self.roles["roles"]["evidence-auditor"]["lens"].lower()
+        self.assertTrue(any(w in lens for w in ("measured", "assumed", "evidence")))
+
+    # ── per-run override ─────────────────────────────────────────────────
+    def test_roles_can_be_overridden_per_run(self):
+        panel = [{"name": "a", "role": "correctness"},
+                 {"name": "b", "role": "security"}]
+        out = self.m.apply_role_override(panel, "risk-of-ruin,evidence-auditor")
+        self.assertEqual([p["role"] for p in out],
+                         ["risk-of-ruin", "evidence-auditor"])
+
+    def test_an_override_shorter_than_the_panel_cycles(self):
+        """Three panelists, two roles: the third reuses the first rather than
+        falling back to its code-review lens, which would be the wrong domain."""
+        panel = [{"name": n, "role": "correctness"} for n in "abc"]
+        out = self.m.apply_role_override(panel, "risk-of-ruin,evidence-auditor")
+        self.assertEqual([p["role"] for p in out],
+                         ["risk-of-ruin", "evidence-auditor", "risk-of-ruin"])
+
+    def test_no_override_leaves_the_panel_alone(self):
+        panel = [{"name": "a", "role": "correctness"}]
+        self.assertEqual(self.m.apply_role_override(panel, None)[0]["role"],
+                         "correctness")
+
+    def test_an_unknown_role_in_the_override_is_rejected_loudly(self):
+        """Silently falling back would run a review that LOOKS role-diverse."""
+        panel = [{"name": "a", "role": "correctness"}]
+        with self.assertRaises(SystemExit):
+            self.m.apply_role_override(panel, "no-such-role", roles=self.roles)
+
+    def test_the_override_does_not_mutate_the_caller_list(self):
+        panel = [{"name": "a", "role": "correctness"}]
+        self.m.apply_role_override(panel, "risk-of-ruin")
+        self.assertEqual(panel[0]["role"], "correctness")
