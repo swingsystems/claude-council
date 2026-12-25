@@ -60,7 +60,13 @@ NON_CHAT = ("embed", "rerank", "vision", "image", "ocr", "parse", "speech",
             # the probe, so liveness alone does not identify a chat model — an
             # image generator will happily emit text. Filter by what a model IS,
             # not only by whether it responds.
-            "diffusion")
+            "diffusion",
+            # Added with the Gemini, Groq, Mistral and Cerebras providers: their
+            # catalogs mix chat models with speech, video, music, moderation and
+            # agent systems that share the /models listing.
+            "tts", "audio", "whisper", "voxtral", "transcri", "imagen", "veo",
+            "lyria", "aqa", "moderation", "computer-use", "robotics",
+            "native-audio", "-live", "compound")
 
 
 # --------------------------------------------------------------------------- io
@@ -474,14 +480,16 @@ def budget_for_model(model: str, configured: int) -> int:
 def provider_order(cfg: dict) -> list:
     """Providers in the order the panel should draw from.
 
-    Default is NVIDIA first, then OpenRouter: one NVIDIA key is account-level and
-    covers a whole catalog, while OpenRouter's free tier is rate-limited to 50
-    requests a day at a zero balance. Draw from the roomier one first and fall
-    through. `provider_preference` in config overrides; a name with no configured
+    Default is NVIDIA first (one account-level key covers a whole catalog), then
+    the direct free tiers -- Google AI Studio, Groq, Mistral, Cerebras -- and
+    OpenRouter last among the free ones, because its free tier is rate-limited
+    to 50 requests a day at a zero balance. OpenAI is paid and comes last.
+    Draw from the roomier ones first and fall through. `provider_preference` in config overrides; a name with no configured
     provider is skipped rather than crashing the run.
     """
     configured = cfg.get("providers", {})
-    pref = cfg.get("provider_preference") or ["nvidia", "openrouter", "openai"]
+    pref = cfg.get("provider_preference") or [
+        "nvidia", "google", "groq", "mistral", "cerebras", "openrouter", "openai"]
     ordered = [n for n in pref if n in configured]
     return ordered + [n for n in configured if n not in ordered]
 
@@ -521,6 +529,11 @@ def candidate_models(catalog: list, provider_name: str, *, dead: set,
     out = []
     for entry in catalog:
         mid = entry.get("id") if isinstance(entry, dict) else str(entry)
+        # Gemini's OpenAI-compatible /models lists "models/gemini-...". The
+        # chat endpoint takes the bare id, and the prefix would read as a
+        # vendor called "models" to lineage_of.
+        if mid and mid.startswith("models/"):
+            mid = mid[len("models/"):]
         if not mid or dead_key(provider_name, mid) in dead or mid in in_use:
             continue
         if any(t in mid.lower() for t in NON_CHAT):
@@ -593,6 +606,8 @@ def lineage_of(panelist: dict) -> str:
     if panelist.get("lineage"):
         return panelist["lineage"]
     model = panelist.get("model", "").lower()
+    if model.startswith("models/"):
+        model = model[len("models/"):]
     if "/" in model:
         vendor = model.split("/")[0]
         return _VENDOR_ALIASES.get(vendor, vendor)

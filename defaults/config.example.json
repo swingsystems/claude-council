@@ -1,6 +1,6 @@
 {
   "timeout_seconds": 600,
-  "_comment": "Keys are NOT stored here. Resolution order: environment variable named in api_key_env, then macOS Keychain item named in keychain_service, then credentials.json (mode 0600). These model IDs ROT \u2014 four of the six shipped here were retired within six weeks. Do not trust them and do not trust the catalog either: it lists models the gateway does not serve (44 of 58 NIM ids returned 404 when probed). Run `--autopanel` after install: it probes live models on a REAL prompt and proposes a working panel. `--autopanel --apply` writes it.",
+  "_comment": "Keys are NOT stored here. Resolution order: environment variable named in api_key_env, then macOS Keychain item named in keychain_service, then credentials.json (mode 0600). These model IDs ROT — four of the six shipped here were retired within six weeks. Do not trust them and do not trust the catalog either: it lists models the gateway does not serve (44 of 58 NIM ids returned 404 when probed). Run `--autopanel` after install: it probes live models on a REAL prompt and proposes a working panel. `--autopanel --apply` writes it.",
   "providers": {
     "nvidia": {
       "base_url": "https://integrate.api.nvidia.com/v1",
@@ -12,13 +12,42 @@
       "base_url": "https://api.openai.com/v1",
       "api_key_env": "OPENAI_API_KEY",
       "_signup": "https://platform.openai.com/api-keys",
-      "keychain_service": "openai-api-key"
+      "keychain_service": "openai-api-key",
+      "free": false
     },
     "openrouter": {
       "base_url": "https://openrouter.ai/api/v1",
       "api_key_env": "OPENROUTER_API_KEY",
       "_signup": "https://openrouter.ai/keys -- ':free' models need no card and no balance",
       "keychain_service": "openrouter-api-key"
+    },
+    "google": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "keychain_service": "gemini-api-key",
+      "free": true,
+      "_signup": "https://aistudio.google.com/apikey -- free tier, no card; limits are per project and shown in AI Studio"
+    },
+    "groq": {
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "keychain_service": "groq-api-key",
+      "free": true,
+      "_signup": "https://console.groq.com/keys -- free tier, no card; limits are per organization"
+    },
+    "mistral": {
+      "base_url": "https://api.mistral.ai/v1",
+      "api_key_env": "MISTRAL_API_KEY",
+      "keychain_service": "mistral-api-key",
+      "free": true,
+      "_signup": "https://console.mistral.ai/api-keys -- free mode needs phone verification and may train on inputs"
+    },
+    "cerebras": {
+      "base_url": "https://api.cerebras.ai/v1",
+      "api_key_env": "CEREBRAS_API_KEY",
+      "keychain_service": "cerebras-api-key",
+      "free": true,
+      "_signup": "https://cloud.cerebras.ai -- free terms have changed; confirm a free allowance exists before relying on it"
     }
   },
   "panelists": [
@@ -73,5 +102,5 @@
     "openrouter",
     "openai"
   ],
-  "_provider_preference_note": "Order --autopanel draws from. NVIDIA first: one account-level key covers a whole catalog. OpenRouter second: its ':free' tier needs no card, but is capped at 50 requests/day on a zero balance, so it is the fallback rather than the first stop. Only ':free' models are ever drawn from OpenRouter \u2014 a paid one there would bill silently."
+  "_provider_preference_note": "Order --autopanel draws from. NVIDIA first: one account-level key covers a whole catalog. OpenRouter second: its ':free' tier needs no card, but is capped at 50 requests/day on a zero balance, so it is the fallback rather than the first stop. Only ':free' models are ever drawn from OpenRouter — a paid one there would bill silently."
 }

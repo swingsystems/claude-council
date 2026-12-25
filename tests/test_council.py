@@ -837,5 +837,27 @@ class AutoReplaceTests(unittest.TestCase):
         self.assertEqual(L("gpt-5.2", "openai"), "openai")
         self.assertEqual(L("something-new", "acme"), "acme")
 
+    def test_gemini_catalog_ids_lose_their_models_prefix(self):
+        cat = [{"id": "models/gemini-3-flash"}, {"id": "models/text-embedding-005"},
+               {"id": "models/gemini-3-flash-tts"}, {"id": "models/veo-4"},
+               {"id": "models/imagen-5"}]
+        self.assertEqual(self.m.candidate_models(cat, "google", dead=set(),
+                                                 in_use=set()), ["gemini-3-flash"])
+        self.assertEqual(self.m.lineage_of({"model": "models/gemini-3-flash",
+                                            "provider": "google"}), "google")
+
+    def test_speech_and_agent_systems_are_not_chat_models(self):
+        cat = [{"id": "whisper-large-v3"}, {"id": "groq/compound"},
+               {"id": "mistral-moderation-latest"}, {"id": "voxtral-small"},
+               {"id": "openai/gpt-oss-120b"}]
+        self.assertEqual(self.m.candidate_models(cat, "groq", dead=set(),
+                                                 in_use=set()), ["openai/gpt-oss-120b"])
+
+    def test_direct_free_tiers_come_before_openrouter_and_openai_last(self):
+        cfg = {"providers": {n: {} for n in
+                             ("openai", "openrouter", "groq", "google", "nvidia")}}
+        self.assertEqual(self.m.provider_order(cfg),
+                         ["nvidia", "google", "groq", "openrouter", "openai"])
+
     def test_names_do_not_end_in_punctuation(self):
         self.assertEqual(self.m._short_name("poolside/laguna-xs-2.1", set()), "laguna-xs-2")
