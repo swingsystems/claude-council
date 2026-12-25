@@ -157,6 +157,11 @@ def classify_error(err: str) -> str:
     # zero), not the model being gone -- never grounds for auto-replacement.
     if "HTTP 429" in err or "exceeded your current quota" in err:
         return "rate_limited"
+    # 402: the key is valid but the account has no plan or budget (Mistral
+    # answers this until a plan is activated in its console). An account
+    # problem like auth -- the model is fine.
+    if "HTTP 402" in err or "subscription" in err:
+        return "billing"
     if "timed out" in err or "timeout" in err.lower():
         return "timeout"
     if "410" in err or "end of life" in err:

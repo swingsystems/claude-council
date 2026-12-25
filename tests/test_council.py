@@ -608,6 +608,8 @@ class AutoReplaceTests(unittest.TestCase):
         self.assertEqual(c("HTTP 503: This model is currently experiencing high demand"),
                          "overloaded")
         self.assertEqual(c("HTTP 429: You exceeded your current quota"), "rate_limited")
+        self.assertEqual(c('HTTP 402: {"message":"You need a subscription to access '
+                           'this API."}'), "billing")
 
     def test_quota_and_demand_errors_never_trigger_replacement(self):
         for err in ("HTTP 429: You exceeded your current quota",
